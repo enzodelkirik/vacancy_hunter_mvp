@@ -28,7 +28,18 @@ _PURE_SALES_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 _OPS_PROJECT_RE = re.compile(
-    r"\b(операцион\w*|проект\w*|координатор\w*|кпэ|kpi|регламент\w*|процесс\w*|безопасност\w*|риск\w*)\b",
+    r"\b(операцион\w*|проект\w*|координатор\w*|кпэ|kpi|регламент\w*|процесс\w*|комплаенс\w*|контрагент\w*)\b",
+    re.IGNORECASE,
+)
+_BENEFIT_SPORT_RE = re.compile(
+    r"(социальн\w*\s+пакет|соцпакет|оплата\s+спортивн\w*\s+секц\w*|"
+    r"компенсац\w*\s+фитнес\w*|фитнес[\s-]*абонемент|дмс\w*)",
+    re.IGNORECASE,
+)
+_CORE_SPORT_DOMAIN_RE = re.compile(
+    r"\b(спорт\w*\s+(клуб|федерац\w*|объект\w*|мероприят\w*|проект\w*|маркетинг\w*|директор\w*)|"
+    r"федерац\w*\s+\w*\s*спорт\w*|футбольн\w*\s+клуб|хоккейн\w*\s+клуб|спортивн\w*\s+клуб|"
+    r"турнир\w*|соревнован\w*|чемпионат\w*|стадион\w*|спорткомплекс\w*|спонсор\w*)\b",
     re.IGNORECASE,
 )
 
@@ -149,12 +160,15 @@ def score_vacancy(
         text_all,
         re.IGNORECASE,
     ):
-        global_delta -= 2.5
-        reasons.append("линейные продажи в заголовке (-2.5)")
+        global_delta -= 3.5
+        reasons.append("линейные продажи в заголовке (-3.5)")
 
     if _OPS_PROJECT_RE.search(title):
-        global_delta += 2.0
-        reasons.append("профильный фокус в заголовке (+2.0)")
+        global_delta += 1.5
+        reasons.append("профильный фокус в заголовке (+1.5)")
+
+    # Отсекаем случай, когда "спорт" упомянут в соцпакете/ДМС, а сама вакансия не про спорт
+    benefit_sport_only = bool(_BENEFIT_SPORT_RE.search(desc) and not _CORE_SPORT_DOMAIN_RE.search(text_all))
 
     if stopwords:
         for sw in stopwords:
@@ -169,14 +183,17 @@ def score_vacancy(
     if salary_net is None:
         reasons.append("з/п не указана (уточнить)")
     elif salary_net >= min_needed:
-        salary_delta = 2.0
+        salary_delta = 3.0
         reasons.append(f"з/п ок для {zone_label} (~{int(salary_net):,} ₽ net >= {int(min_needed):,})".replace(",", " "))
-    elif salary_net >= min_needed * 0.80:
+    elif salary_net >= min_needed * 0.85:
         salary_delta = 0.5
         reasons.append(f"з/п близко к порогу {zone_label} (~{int(salary_net):,} ₽ net)".replace(",", " "))
-    else:
-        salary_delta = -1.5
+    elif salary_net >= min_needed * 0.65:
+        salary_delta = -4.0
         reasons.append(f"з/п ниже порога {zone_label} (~{int(salary_net):,} ₽ net < {int(min_needed):,})".replace(",", " "))
+    else:
+        salary_delta = -7.0
+        reasons.append(f"з/п заметно ниже порога {zone_label} (~{int(salary_net):,} ₽ net < {int(min_needed):,})".replace(",", " "))
 
     fmt = _detect_format(vacancy, text_all)
 
@@ -211,6 +228,10 @@ def score_vacancy(
                 raw_score -= penalty
                 matched_tags.append(f"-{kw} (-{penalty:g})")
 
+        if benefit_sport_only and pid in (1, 2):
+            raw_score -= 8.0
+            matched_tags.append("спорт только в соцпакете (-8)")
+
         total_p = round(raw_score * p_weight + salary_delta + global_delta, 2)
         if fmt not in allowed and allowed:
             total_p = round(total_p - 2.0, 2)
@@ -225,8 +246,8 @@ def score_vacancy(
             best_name = p_name
             best_reasons = matched_tags[:8]
 
-    high_th = float(config.scoring.get("priority_high", 12))
-    med_th = float(config.scoring.get("priority_medium", 6))
+    high_th = float(config.scoring.get("priority_high", 22))
+    med_th = float(config.scoring.get("priority_medium", 14))
     if best_score >= high_th:
         priority = "high"
     elif best_score >= med_th:

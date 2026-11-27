@@ -15,9 +15,9 @@
     "max_retries": 3
   },
   "scoring": {
-    "min_score_to_export": 6,
-    "priority_high": 12,
-    "priority_medium": 6
+    "min_score_to_export": 14,
+    "priority_high": 22,
+    "priority_medium": 14
   },
   "paths": {
     "db_path": "data/vacancies_mvp.db",

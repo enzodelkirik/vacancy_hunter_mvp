@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 from collections import Counter
+from html import unescape
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +10,105 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from config import SCORING_VERSION, Settings
+
+
+_TAG_RE = re.compile(r"<[^>]+>")
+_DUTIES_START_RE = re.compile(
+    r"(?:^|\n)\s*(?:основные\s+)?(?:обязанност\w*|задач\w*|чем\s+предстоит\s+заниматься\??|твои\s+задачи)\s*:?\s*(?:\n|$)",
+    re.IGNORECASE,
+)
+_DUTIES_STOP_RE = re.compile(
+    r"\n\s*(?:требован\w*|пожелан\w*|услов\w*|мы\s+предлага\w*|что\s+мы\s+предлага\w*|будет\s+плюсом|ожидани\w*|что\s+для\s+нас\s+важно\??)\s*:?(?:\n|$)",
+    re.IGNORECASE,
+)
+_NOISE_LINE_RE = re.compile(
+    r"^(обратите\s+внимание|мы\s+—\s+|являемся\s+|наша\s+(?:миссия|команда)|"
+    r"компания\s+(?:работает|специализируется|входит)|с\s+\d{4}\s+года|добрый\s+день)",
+    re.IGNORECASE,
+)
+_MULTI_SPACE_RE = re.compile(r"[ \t]+")
+
+
+def _clean_url(raw_url: str, vacancy_id: str) -> str:
+    u = str(raw_url or "").strip()
+    if u:
+        return u.split("?", 1)[0]
+    if vacancy_id:
+        return f"https://hh.ru/vacancy/{vacancy_id}"
+    return ""
+
+
+def _clean_area(raw_area: str) -> str:
+    if not raw_area:
+        return ""
+    cleaned = re.sub(r"\s*,\s*", ", ", raw_area.strip())
+    return _MULTI_SPACE_RE.sub(" ", cleaned)
+
+
+def _extract_duties_list(vacancy: dict[str, Any], max_items: int = 4) -> list[str]:
+    raw_text = str(
+        vacancy.get("raw_text")
+        or vacancy.get("description")
+        or vacancy.get("body")
+        or ""
+    ).strip()
+    if not raw_text:
+        return []
+
+    if "<" in raw_text and ">" in raw_text:
+        text_with_breaks = re.sub(
+            r"</?(?:li|p|br|div|h[1-6]|tr|ul|ol|dt|dd)[^>]*>",
+            "\n",
+            raw_text,
+            flags=re.IGNORECASE,
+        )
+        plain = unescape(_TAG_RE.sub("", text_with_breaks))
+    else:
+        plain = unescape(raw_text)
+
+    plain = plain.replace("\r\n", "\n").replace("\r", "\n")
+
+    start_match = _DUTIES_START_RE.search(plain)
+    if not start_match:
+        return []
+
+    segment = plain[start_match.end():]
+    stop_match = _DUTIES_STOP_RE.search(segment)
+    if stop_match:
+        segment = segment[:stop_match.start()]
+
+    items: list[str] = []
+    for line in segment.splitlines():
+        cleaned = re.sub(r"^\s*[-•*▪▸►–—·]+\s*", "", line).strip()
+        cleaned = re.sub(r"^\s*\d+[.)]\s*", "", cleaned).strip()
+        cleaned = re.sub(r"[;]+$", "", cleaned).strip()
+        cleaned = _MULTI_SPACE_RE.sub(" ", cleaned)
+
+        if not cleaned or len(cleaned) < 12:
+            continue
+        if _NOISE_LINE_RE.search(cleaned):
+            continue
+        if re.fullmatch(
+            r"(обязанности|основные задачи|задачи|требования|условия):?",
+            cleaned,
+            re.IGNORECASE,
+        ):
+            continue
+
+        if len(cleaned) > 150:
+            cleaned = cleaned[:147].rstrip() + "..."
+        items.append(cleaned)
+        if len(items) >= max_items:
+            break
+
+    return items
+
+
+def _format_duties_text(vacancy: dict[str, Any], max_items: int = 4) -> str:
+    items = _extract_duties_list(vacancy, max_items=max_items)
+    if not items:
+        return "блок задач не выделен"
+    return "\n".join(f"• {item}" for item in items)
 
 
 class ReportGenerator:
@@ -20,26 +121,125 @@ class ReportGenerator:
 
         threshold = self.settings.scoring.min_score_to_export
         filtered = [
-            v for v in vacancies if int(v.get("total_score") or 0) >= threshold
+            v for v in vacancies if float(v.get("total_score") or 0) >= threshold
         ]
         filtered.sort(
             key=lambda v: (
-                int(v.get("total_score") or 0),
+                float(v.get("total_score") or 0),
                 str(v.get("updated_at") or ""),
             ),
             reverse=True,
         )
 
         wb = Workbook()
+
+        # Лист 1: компактная таблица для просмотра
         ws = wb.active
         ws.title = "Vacancies"
 
-        profile_codes = [p.code for p in self.settings.profiles]
-
         headers = [
+            "Балл",
+            "Резюме",
+            "Вакансия / Компания",
+            "Зарплата",
+            "Город",
+            "Ссылка",
+            "Обязанности",
+            "Обоснование",
+        ]
+
+        header_fill = PatternFill(
+            start_color="1F4E78", end_color="1F4E78", fill_type="solid"
+        )
+        header_font = Font(color="FFFFFF", bold=True, size=10)
+        link_font = Font(color="0563C1", underline="single", size=10)
+
+        ws.append(headers)
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+        for row_idx, v in enumerate(filtered, start=2):
+            vid = str(v.get("vacancy_id") or "")
+            clean_url = _clean_url(str(v.get("url") or ""), vid)
+            title = str(v.get("title") or "Без названия").strip()
+            company = str(v.get("company") or "").strip()
+            role_label = f"{title}\n({company})" if company else title
+            duties_str = _format_duties_text(v, max_items=4)
+            reasons_str = str(v.get("matched_keywords") or "")
+            area_clean = _clean_area(str(v.get("area") or ""))
+
+            score_val = round(float(v.get("total_score") or 0), 1)
+            link_cell_val = (
+                f'=HYPERLINK("{clean_url}", "hh.ru #{vid or "link"}")'
+                if clean_url
+                else "—"
+            )
+
+            ws.append(
+                [
+                    score_val,
+                    str(
+                        v.get("recommended_resume_title")
+                        or v.get("recommended_resume")
+                        or ""
+                    ),
+                    role_label,
+                    str(v.get("salary") or "не указана"),
+                    area_clean,
+                    link_cell_val,
+                    duties_str,
+                    reasons_str,
+                ]
+            )
+
+            ws.cell(row=row_idx, column=1).alignment = Alignment(horizontal="center", vertical="top")
+            ws.cell(row=row_idx, column=2).alignment = Alignment(vertical="top", wrap_text=True)
+            ws.cell(row=row_idx, column=3).alignment = Alignment(vertical="top", wrap_text=True)
+            ws.cell(row=row_idx, column=4).alignment = Alignment(vertical="top", wrap_text=True)
+            ws.cell(row=row_idx, column=5).alignment = Alignment(vertical="top", wrap_text=True)
+
+            link_cell = ws.cell(row=row_idx, column=6)
+            link_cell.alignment = Alignment(horizontal="center", vertical="top")
+            if clean_url:
+                link_cell.font = link_font
+
+            ws.cell(row=row_idx, column=7).alignment = Alignment(vertical="top", wrap_text=True)
+            ws.cell(row=row_idx, column=8).alignment = Alignment(vertical="top", wrap_text=True)
+
+            line_count = max(
+                len(role_label.splitlines()),
+                len(duties_str.splitlines()),
+                2,
+            )
+            ws.row_dimensions[row_idx].height = min(130, max(28, line_count * 15 + 6))
+
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = f"A1:H{max(1, len(filtered) + 1)}"
+
+        column_widths = {
+            "A": 8,
+            "B": 32,
+            "C": 34,
+            "D": 22,
+            "E": 18,
+            "F": 16,
+            "G": 58,
+            "H": 44,
+        }
+        for col_letter, width in column_widths.items():
+            ws.column_dimensions[col_letter].width = width
+
+        # Лист 2: полные технические данные и баллы по профилям
+        ws_details = wb.create_sheet(title="Details")
+        profile_codes = [p.code for p in self.settings.profiles]
+        detail_headers = [
             "ID",
             "Балл",
             "Приоритет",
+            "Статус",
             "Рекомендуемое резюме",
             "Название вакансии",
             "Компания",
@@ -47,25 +247,16 @@ class ReportGenerator:
             "Локация",
             "Опыт",
             "Формат / График",
-            "Статус",
             *[f"Балл: {code}" for code in profile_codes],
-            "Стоп-слова",
-            "Обоснование",
-            "Ссылка",
+            "URL",
             "Версия правил",
         ]
-
-        header_fill = PatternFill(
-            start_color="1F4E78", end_color="1F4E78", fill_type="solid"
-        )
-        header_font = Font(color="FFFFFF", bold=True, size=10)
-
-        ws.append(headers)
-        for col_idx in range(1, len(headers) + 1):
-            cell = ws.cell(row=1, column=col_idx)
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(vertical="center", wrap_text=True)
+        ws_details.append(detail_headers)
+        for col_idx in range(1, len(detail_headers) + 1):
+            c = ws_details.cell(row=1, column=col_idx)
+            c.fill = header_fill
+            c.font = header_font
+            c.alignment = Alignment(vertical="center", wrap_text=True)
 
         for v in filtered:
             scores_map = v.get("profile_scores") or {}
@@ -80,64 +271,35 @@ class ReportGenerator:
                 )
                 if part
             )
+            vid = str(v.get("vacancy_id") or "")
+            clean_url = _clean_url(str(v.get("url") or ""), vid)
 
-            row = [
-                str(v.get("vacancy_id") or ""),
-                int(v.get("total_score") or 0),
-                str(v.get("priority") or ""),
-                str(
-                    v.get("recommended_resume_title")
-                    or v.get("recommended_resume")
-                    or ""
-                ),
-                str(v.get("title") or ""),
-                str(v.get("company") or ""),
-                str(v.get("salary") or ""),
-                str(v.get("area") or ""),
-                str(v.get("experience") or ""),
-                schedule_or_emp,
-                str(v.get("status") or "new"),
-                *[int(scores_map.get(code) or 0) for code in profile_codes],
-                str(v.get("stopwords") or ""),
-                str(v.get("matched_keywords") or ""),
-                str(v.get("url") or ""),
-                str(v.get("scoring_version") or SCORING_VERSION),
-            ]
-            ws.append(row)
+            ws_details.append(
+                [
+                    vid,
+                    round(float(v.get("total_score") or 0), 2),
+                    str(v.get("priority") or ""),
+                    str(v.get("status") or "new"),
+                    str(
+                        v.get("recommended_resume_title")
+                        or v.get("recommended_resume")
+                        or ""
+                    ),
+                    str(v.get("title") or ""),
+                    str(v.get("company") or ""),
+                    str(v.get("salary") or ""),
+                    _clean_area(str(v.get("area") or "")),
+                    str(v.get("experience") or ""),
+                    schedule_or_emp,
+                    *[round(float(scores_map.get(code) or 0), 2) for code in profile_codes],
+                    clean_url,
+                    str(v.get("scoring_version") or SCORING_VERSION),
+                ]
+            )
 
-        ws.freeze_panes = "A2"
-        ws.auto_filter.ref = f"A1:{self._col_letter(len(headers))}{max(1, len(filtered) + 1)}"
-
-        column_widths = {
-            "A": 13,
-            "B": 8,
-            "C": 12,
-            "D": 36,
-            "E": 40,
-            "F": 28,
-            "G": 22,
-            "H": 22,
-            "I": 18,
-            "J": 22,
-            "K": 12,
-        }
-        for col_letter, width in column_widths.items():
-            ws.column_dimensions[col_letter].width = width
-
-        for idx in range(len(profile_codes)):
-            letter = self._col_letter(12 + idx)
-            ws.column_dimensions[letter].width = 16
-
+        ws_details.freeze_panes = "A2"
         wb.save(out_path)
         return out_path
-
-    @staticmethod
-    def _col_letter(col_num: int) -> str:
-        result = ""
-        while col_num > 0:
-            col_num, remainder = divmod(col_num - 1, 26)
-            result = chr(65 + remainder) + result
-        return result
 
     def export_markdown(self, vacancies: list[dict[str, Any]]) -> Path:
         report_path = Path(self.settings.paths.report_path)
@@ -146,17 +308,17 @@ class ReportGenerator:
         threshold = self.settings.scoring.min_score_to_export
         total_count = len(vacancies)
         with_desc_count = sum(
-            1 for v in vacancies if str(v.get("raw_text") or "").strip()
+            1 for v in vacancies if str(v.get("raw_text") or v.get("description") or "").strip()
         )
         passed_count = sum(
-            1 for v in vacancies if int(v.get("total_score") or 0) >= threshold
+            1 for v in vacancies if float(v.get("total_score") or 0) >= threshold
         )
         below_count = total_count - passed_count
 
         resume_counter = Counter(
             str(v.get("recommended_resume_title") or v.get("recommended_resume") or "не определено")
             for v in vacancies
-            if int(v.get("total_score") or 0) >= threshold
+            if float(v.get("total_score") or 0) >= threshold
         )
         priority_counter = Counter(
             str(v.get("priority") or "low") for v in vacancies
@@ -167,14 +329,14 @@ class ReportGenerator:
 
         sorted_vacancies = sorted(
             vacancies,
-            key=lambda v: int(v.get("total_score") or 0),
+            key=lambda v: float(v.get("total_score") or 0),
             reverse=True,
         )
         top_vacancies = [
-            v for v in sorted_vacancies if int(v.get("total_score") or 0) >= threshold
+            v for v in sorted_vacancies if float(v.get("total_score") or 0) >= threshold
         ][:20]
         below_sample = [
-            v for v in reversed(sorted_vacancies) if int(v.get("total_score") or 0) < threshold
+            v for v in reversed(sorted_vacancies) if float(v.get("total_score") or 0) < threshold
         ][:15]
 
         lines: list[str] = [
@@ -224,21 +386,30 @@ class ReportGenerator:
             lines.append("Подходящих вакансий выше порога пока нет.")
         else:
             for item in top_vacancies:
-                title = str(item.get("title") or "Без названия")
-                company = str(item.get("company") or "Компания не указана")
-                salary = str(item.get("salary") or "з/п не указана")
-                score = int(item.get("total_score") or 0)
+                vid = str(item.get("vacancy_id") or "")
+                title = str(item.get("title") or "Без названия").strip()
+                company = str(item.get("company") or "Компания не указана").strip()
+                salary = str(item.get("salary") or "з/п не указана").strip()
+                area = _clean_area(str(item.get("area") or ""))
+                score = round(float(item.get("total_score") or 0), 1)
                 rec = str(
                     item.get("recommended_resume_title")
                     or item.get("recommended_resume")
                     or ""
                 )
-                url = str(item.get("url") or "")
+                clean_url = _clean_url(str(item.get("url") or ""), vid)
+                link_label = f"hh.ru #{vid}" if vid else "hh.ru"
+                link_md = f"[{link_label}]({clean_url})" if clean_url else link_label
+                loc_part = f" · {area}" if area else ""
                 reasons = str(item.get("matched_keywords") or "")
+                duties = _extract_duties_list(item, max_items=3)
+
                 lines.append(
-                    f"- **[{score} б.] {title}** — *{company}* ({salary}) | "
-                    f"Резюме: `{rec}` | [Ссылка]({url})"
+                    f"- **[{score:g} б.] {title}** — *{company}* ({salary}{loc_part}) | "
+                    f"Резюме: `{rec}` | {link_md}"
                 )
+                if duties:
+                    lines.append(f"  - Обязанности: {'; '.join(duties)}")
                 if reasons:
                     lines.append(f"  - Причины: {reasons}")
 
@@ -254,11 +425,14 @@ class ReportGenerator:
             lines.append("Вакансий ниже порога нет.")
         else:
             for item in below_sample:
-                title = str(item.get("title") or "Без названия")
-                score = int(item.get("total_score") or 0)
-                url = str(item.get("url") or "")
+                vid = str(item.get("vacancy_id") or "")
+                title = str(item.get("title") or "Без названия").strip()
+                score = round(float(item.get("total_score") or 0), 1)
+                clean_url = _clean_url(str(item.get("url") or ""), vid)
+                link_label = f"hh.ru #{vid}" if vid else "hh.ru"
+                link_md = f"[{link_label}]({clean_url})" if clean_url else link_label
                 reasons = str(item.get("matched_keywords") or "")
-                lines.append(f"- **[{score} б.] {title}** — [Ссылка]({url})")
+                lines.append(f"- **[{score:g} б.] {title}** — {link_md}")
                 if reasons:
                     lines.append(f"  - Причины: {reasons}")
 
