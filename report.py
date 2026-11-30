@@ -14,16 +14,35 @@ from config import SCORING_VERSION, Settings
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _DUTIES_START_RE = re.compile(
-    r"(?:^|\n)\s*(?:основные\s+)?(?:обязанност\w*|задач\w*|чем\s+предстоит\s+заниматься\??|твои\s+задачи)\s*:?\s*(?:\n|$)",
+    r"(?:^|\n)\s*(?:основные\s+)?(?:обязанност\w*|задач\w*|задачи\s+на\s+позиции|"
+    r"чем\s+предстоит\s+заниматься\??|чем\s+нужно\s+заниматься\??|"
+    r"что\s+предстоит\s+делать\??|твои\s+задачи|фокус\s+задач)\s*:?\s*(?:\n|$)",
     re.IGNORECASE,
 )
-_DUTIES_STOP_RE = re.compile(
-    r"\n\s*(?:требован\w*|пожелан\w*|услов\w*|мы\s+предлага\w*|что\s+мы\s+предлага\w*|будет\s+плюсом|ожидани\w*|что\s+для\s+нас\s+важно\??)\s*:?(?:\n|$)",
+_REQUIREMENTS_START_RE = re.compile(
+    r"(?:^|\n)\s*(?:требован\w*|требования\s+к\s+кандидат\w*|пожелан\w*|пожелания\s+к\s+кандидат\w*|"
+    r"ожидани\w*|что\s+для\s+нас\s+важно\??|что\s+важно|чего\s+мы\s+жд[её]м\??|"
+    r"какой\s+опыт\s+(?:нужен|важен|ждем|ждём)\??|навык\w*|кого\s+мы\s+ищем|"
+    r"наш\s+кандидат|кандидат\w*\s+(?:должен|ждём|ждем))\s*:?\s*(?:\n|$)",
+    re.IGNORECASE,
+)
+_SECTION_BOUNDARY_RE = re.compile(
+    r"\n\s*(?:основные\s+)?(?:обязанност\w*|задач\w*|задачи\s+на\s+позиции|"
+    r"чем\s+предстоит\s+заниматься\??|чем\s+нужно\s+заниматься\??|что\s+предстоит\s+делать\??|"
+    r"твои\s+задачи|фокус\s+задач|требован\w*|требования\s+к\s+кандидат\w*|"
+    r"пожелан\w*|пожелания\s+к\s+кандидат\w*|ожидани\w*|что\s+для\s+нас\s+важно\??|"
+    r"что\s+важно|чего\s+мы\s+жд[её]м\??|какой\s+опыт\s+(?:нужен|важен|ждем|ждём)\??|"
+    r"навык\w*|кого\s+мы\s+ищем|услов\w*|мы\s+предлага\w*|что\s+мы\s+предлага\w*|"
+    r"будет\s+плюсом)\s*:?(?:\n|$)",
     re.IGNORECASE,
 )
 _NOISE_LINE_RE = re.compile(
     r"^(обратите\s+внимание|мы\s+—\s+|являемся\s+|наша\s+(?:миссия|команда)|"
-    r"компания\s+(?:работает|специализируется|входит)|с\s+\d{4}\s+года|добрый\s+день)",
+    r"компания\s+(?:работает|специализируется|входит)|с\s+\d{4}\s+года|добрый\s+день|"
+    r"привет[!.\s]|приветствуем\w*|наш\s+фокус\b|созда[её]м\s+продукт\w*|в\s+портфель\s+входят|"
+    r"инвестиционн\w*\s+групп\w*|лидеров\s+рынка|это\s+крупнейш\w*\s+сет\w*|"
+    r"помогать\s+бизнесу\s+расти|красивый\s+вид\s+из\s+окна|ит-аккредитац\w*|"
+    r"отклик\w*\s+на\s+ваканси\w*|функциональные\s+обязанности\s*:?)",
     re.IGNORECASE,
 )
 _MULTI_SPACE_RE = re.compile(r"[ \t]+")
@@ -45,7 +64,7 @@ def _clean_area(raw_area: str) -> str:
     return _MULTI_SPACE_RE.sub(" ", cleaned)
 
 
-def _extract_duties_list(vacancy: dict[str, Any], max_items: int = 4) -> list[str]:
+def _to_plain_text(vacancy: dict[str, Any]) -> str:
     raw_text = str(
         vacancy.get("raw_text")
         or vacancy.get("description")
@@ -53,7 +72,7 @@ def _extract_duties_list(vacancy: dict[str, Any], max_items: int = 4) -> list[st
         or ""
     ).strip()
     if not raw_text:
-        return []
+        return ""
 
     if "<" in raw_text and ">" in raw_text:
         text_with_breaks = re.sub(
@@ -66,17 +85,10 @@ def _extract_duties_list(vacancy: dict[str, Any], max_items: int = 4) -> list[st
     else:
         plain = unescape(raw_text)
 
-    plain = plain.replace("\r\n", "\n").replace("\r", "\n")
+    return plain.replace("\r\n", "\n").replace("\r", "\n")
 
-    start_match = _DUTIES_START_RE.search(plain)
-    if not start_match:
-        return []
 
-    segment = plain[start_match.end():]
-    stop_match = _DUTIES_STOP_RE.search(segment)
-    if stop_match:
-        segment = segment[:stop_match.start()]
-
+def _clean_lines_from_segment(segment: str, max_items: int = 4) -> list[str]:
     items: list[str] = []
     for line in segment.splitlines():
         cleaned = re.sub(r"^\s*[-•*▪▸►–—·]+\s*", "", line).strip()
@@ -84,12 +96,12 @@ def _extract_duties_list(vacancy: dict[str, Any], max_items: int = 4) -> list[st
         cleaned = re.sub(r"[;]+$", "", cleaned).strip()
         cleaned = _MULTI_SPACE_RE.sub(" ", cleaned)
 
-        if not cleaned or len(cleaned) < 12:
+        if not cleaned or len(cleaned) < 10:
             continue
         if _NOISE_LINE_RE.search(cleaned):
             continue
         if re.fullmatch(
-            r"(обязанности|основные задачи|задачи|требования|условия):?",
+            r"(обязанности|основные задачи|задачи|требования|пожелания|ожидания|навыки|условия):?",
             cleaned,
             re.IGNORECASE,
         ):
@@ -104,10 +116,60 @@ def _extract_duties_list(vacancy: dict[str, Any], max_items: int = 4) -> list[st
     return items
 
 
+def _extract_section_items(
+    plain: str,
+    start_re: re.Pattern[str],
+    max_items: int = 4,
+    fallback_from_start: bool = False,
+) -> list[str]:
+    if not plain:
+        return []
+
+    start_match = start_re.search(plain)
+    if not start_match:
+        if not fallback_from_start:
+            return []
+        return _clean_lines_from_segment(plain, max_items=min(2, max_items))
+
+    segment = plain[start_match.end():]
+    stop_match = _SECTION_BOUNDARY_RE.search(segment)
+    if stop_match:
+        segment = segment[:stop_match.start()]
+
+    return _clean_lines_from_segment(segment, max_items=max_items)
+
+
+def _extract_duties_list(vacancy: dict[str, Any], max_items: int = 4) -> list[str]:
+    plain = _to_plain_text(vacancy)
+    return _extract_section_items(
+        plain,
+        _DUTIES_START_RE,
+        max_items=max_items,
+        fallback_from_start=True,
+    )
+
+
+def _extract_requirements_list(vacancy: dict[str, Any], max_items: int = 4) -> list[str]:
+    plain = _to_plain_text(vacancy)
+    return _extract_section_items(
+        plain,
+        _REQUIREMENTS_START_RE,
+        max_items=max_items,
+        fallback_from_start=False,
+    )
+
+
 def _format_duties_text(vacancy: dict[str, Any], max_items: int = 4) -> str:
     items = _extract_duties_list(vacancy, max_items=max_items)
     if not items:
         return "блок задач не выделен"
+    return "\n".join(f"• {item}" for item in items)
+
+
+def _format_requirements_text(vacancy: dict[str, Any], max_items: int = 4) -> str:
+    items = _extract_requirements_list(vacancy, max_items=max_items)
+    if not items:
+        return "блок требований не выделен"
     return "\n".join(f"• {item}" for item in items)
 
 
@@ -145,6 +207,7 @@ class ReportGenerator:
             "Город",
             "Ссылка",
             "Обязанности",
+            "Требования",
             "Обоснование",
         ]
 
@@ -168,6 +231,7 @@ class ReportGenerator:
             company = str(v.get("company") or "").strip()
             role_label = f"{title}\n({company})" if company else title
             duties_str = _format_duties_text(v, max_items=4)
+            req_str = _format_requirements_text(v, max_items=4)
             reasons_str = str(v.get("matched_keywords") or "")
             area_clean = _clean_area(str(v.get("area") or ""))
 
@@ -191,6 +255,7 @@ class ReportGenerator:
                     area_clean,
                     link_cell_val,
                     duties_str,
+                    req_str,
                     reasons_str,
                 ]
             )
@@ -208,16 +273,18 @@ class ReportGenerator:
 
             ws.cell(row=row_idx, column=7).alignment = Alignment(vertical="top", wrap_text=True)
             ws.cell(row=row_idx, column=8).alignment = Alignment(vertical="top", wrap_text=True)
+            ws.cell(row=row_idx, column=9).alignment = Alignment(vertical="top", wrap_text=True)
 
             line_count = max(
                 len(role_label.splitlines()),
                 len(duties_str.splitlines()),
+                len(req_str.splitlines()),
                 2,
             )
-            ws.row_dimensions[row_idx].height = min(130, max(28, line_count * 15 + 6))
+            ws.row_dimensions[row_idx].height = min(140, max(28, line_count * 15 + 6))
 
         ws.freeze_panes = "A2"
-        ws.auto_filter.ref = f"A1:H{max(1, len(filtered) + 1)}"
+        ws.auto_filter.ref = f"A1:I{max(1, len(filtered) + 1)}"
 
         column_widths = {
             "A": 8,
@@ -226,8 +293,9 @@ class ReportGenerator:
             "D": 22,
             "E": 18,
             "F": 16,
-            "G": 58,
-            "H": 44,
+            "G": 52,
+            "H": 52,
+            "I": 42,
         }
         for col_letter, width in column_widths.items():
             ws.column_dimensions[col_letter].width = width
@@ -403,6 +471,7 @@ class ReportGenerator:
                 loc_part = f" · {area}" if area else ""
                 reasons = str(item.get("matched_keywords") or "")
                 duties = _extract_duties_list(item, max_items=3)
+                requirements = _extract_requirements_list(item, max_items=3)
 
                 lines.append(
                     f"- **[{score:g} б.] {title}** — *{company}* ({salary}{loc_part}) | "
@@ -410,6 +479,8 @@ class ReportGenerator:
                 )
                 if duties:
                     lines.append(f"  - Обязанности: {'; '.join(duties)}")
+                if requirements:
+                    lines.append(f"  - Требования: {'; '.join(requirements)}")
                 if reasons:
                     lines.append(f"  - Причины: {reasons}")
 

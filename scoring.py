@@ -31,6 +31,10 @@ _OPS_PROJECT_RE = re.compile(
     r"\b(операцион\w*|проект\w*|координатор\w*|кпэ|kpi|регламент\w*|процесс\w*|комплаенс\w*|контрагент\w*)\b",
     re.IGNORECASE,
 )
+_RELOCATION_RE = re.compile(
+    r"\b(релокац\w*|переезд\w*\s+в\s+[а-яёa-z-]+)\b",
+    re.IGNORECASE,
+)
 _BENEFIT_SPORT_RE = re.compile(
     r"(социальн\w*\s+пакет|соцпакет|оплата\s+спортивн\w*\s+секц\w*|"
     r"компенсац\w*\s+фитнес\w*|фитнес[\s-]*абонемент|дмс\w*)",
@@ -64,6 +68,14 @@ def _compile_kw(pattern: str) -> re.Pattern[str]:
     if _REGEX_META_RE.search(p):
         return re.compile(p, re.IGNORECASE)
     return re.compile(rf"(?<!\w){re.escape(p)}\w*(?!\w)", re.IGNORECASE)
+
+
+def _humanize_kw(pattern: str, prefix: str, suffix: str = "") -> str:
+    cleaned = re.sub(r"\\b|\\w\*|\\s\+|\[[^\]]*\]", " ", pattern)
+    cleaned = re.sub(r"[|()?*+\\]", " ", cleaned)
+    tokens = [tok.strip("._- ") for tok in cleaned.split() if len(tok.strip("._- ")) >= 2]
+    compact = " / ".join(dict.fromkeys(tokens[:3])) if tokens else pattern.strip()
+    return f"{prefix}{compact}{suffix}"
 
 
 def _extract_salary_net(vacancy: dict[str, Any]) -> float | None:
@@ -115,6 +127,8 @@ def _geo_salary_threshold(vacancy: dict[str, Any], search_cfg: dict[str, Any]) -
 
 
 def _detect_format(vacancy: dict[str, Any], text_all: str) -> str:
+    if _RELOCATION_RE.search(text_all):
+        return "релокация"
     schedule = str(vacancy.get("schedule") or vacancy.get("schedule_name") or "").lower()
     if "remote" in schedule or "удален" in schedule or "удалён" in schedule:
         return "удаленка"
@@ -148,12 +162,12 @@ def score_vacancy(
     for pat, weight in config.global_title_penalties:
         if _compile_kw(pat).search(title):
             global_delta += float(weight)
-            reasons.append(f"стоп в заголовке: {pat} ({weight:+.1f})")
+            reasons.append(_humanize_kw(pat, "стоп [заг]: ", f" ({float(weight):+.1f})"))
 
     for pat, weight in config.global_body_penalties:
         if _compile_kw(pat).search(desc):
             global_delta += float(weight)
-            reasons.append(f"стоп в описании: {pat} ({weight:+.1f})")
+            reasons.append(_humanize_kw(pat, "стоп [опис]: ", f" ({float(weight):+.1f})"))
 
     if _PURE_SALES_TITLE_RE.search(title) and not re.search(
         r"\b(спорт\w*|хокке\w*|футбол\w*|теннис\w*|федерац\w*|партнер\w*|спонсор\w*)\b",
@@ -203,6 +217,8 @@ def score_vacancy(
         reasons.append(f"з/п заметно ниже порога {zone_label} (~{int(salary_net):,} ₽ net < {int(min_needed):,})".replace(",", " "))
 
     fmt = _detect_format(vacancy, text_all)
+    if fmt != "не указан":
+        reasons.append(f"формат: {fmt}")
 
     best_id = 1
     best_name = ""
@@ -222,18 +238,18 @@ def score_vacancy(
         for kw, w in pcfg.get("title_boost", []):
             if _compile_kw(str(kw)).search(title):
                 raw_score += float(w)
-                matched_tags.append(f"+{kw} [заг]")
+                matched_tags.append(_humanize_kw(str(kw), "+", " [заг]"))
 
         for kw, w in pcfg.get("body_boost", []):
             if _compile_kw(str(kw)).search(desc):
                 raw_score += float(w)
-                matched_tags.append(f"+{kw} [опис]")
+                matched_tags.append(_humanize_kw(str(kw), "+", " [опис]"))
 
         for kw, w in pcfg.get("negative", []):
             if _compile_kw(str(kw)).search(text_all):
                 penalty = abs(float(w))
                 raw_score -= penalty
-                matched_tags.append(f"-{kw} (-{penalty:g})")
+                matched_tags.append(_humanize_kw(str(kw), "-", f" (-{penalty:g})"))
 
         if benefit_sport_only and pid in (1, 2):
             raw_score -= 8.0
