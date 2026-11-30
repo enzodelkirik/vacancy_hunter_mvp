@@ -167,7 +167,6 @@ def score_vacancy(
         global_delta += 1.5
         reasons.append("профильный фокус в заголовке (+1.5)")
 
-    # Отсекаем случай, когда "спорт" упомянут в соцпакете/ДМС, а сама вакансия не про спорт
     benefit_sport_only = bool(_BENEFIT_SPORT_RE.search(desc) and not _CORE_SPORT_DOMAIN_RE.search(text_all))
 
     if stopwords:
@@ -177,11 +176,19 @@ def score_vacancy(
                 global_delta -= 4.0
                 reasons.append(f"стоп-слово: {sw_clean} (-4.0)")
 
+    hard_floor = float(config.search.get("min_salary_hard_floor", 150000))
+    below_floor_penalty = abs(float(config.scoring.get("below_floor_penalty", 25.0)))
     zone_label, min_needed = _geo_salary_threshold(vacancy, config.search)
     salary_net = _extract_salary_net(vacancy)
     salary_delta = 0.0
+
     if salary_net is None:
         reasons.append("з/п не указана (уточнить)")
+    elif salary_net < hard_floor:
+        salary_delta = -below_floor_penalty
+        reasons.append(
+            f"ниже минимума {int(hard_floor):,} ₽ net (~{int(salary_net):,} ₽ net, штраф -{below_floor_penalty:g})".replace(",", " ")
+        )
     elif salary_net >= min_needed:
         salary_delta = 3.0
         reasons.append(f"з/п ок для {zone_label} (~{int(salary_net):,} ₽ net >= {int(min_needed):,})".replace(",", " "))

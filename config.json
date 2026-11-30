@@ -6,6 +6,7 @@
     "per_page": 50,
     "experience": "",
     "schedule": "",
+    "min_salary_hard_floor": 150000,
     "min_salary_net": 200000,
     "min_salary_moscow_mo": 200000,
     "min_salary_regions_rf": 350000,
@@ -17,7 +18,8 @@
   "scoring": {
     "min_score_to_export": 14,
     "priority_high": 22,
-    "priority_medium": 14
+    "priority_medium": 14,
+    "below_floor_penalty": 25.0
   },
   "paths": {
     "db_path": "data/vacancies_mvp.db",
