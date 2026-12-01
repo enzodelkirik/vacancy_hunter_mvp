@@ -27,6 +27,11 @@ class HHSearcher:
         r"\bассистент\w*\b",
     ]
 
+    _ARCHIVED_TEXT_RE = re.compile(
+        r"(вакансия\s+в\s+архиве|в\s+архиве|при[её]м\s+откликов\s+(закрыт|остановлен)|вакансия\s+неактивн\w*)",
+        re.IGNORECASE,
+    )
+
     def __init__(self, settings: Settings):
         self.settings = settings
         self.session = requests.Session()
@@ -56,13 +61,18 @@ class HHSearcher:
         )
         time.sleep(delay)
 
-    def _request(self, url: str, params: dict[str, Any] | None = None) -> requests.Response:
+    def _request(
+        self, url: str, params: dict[str, Any] | None = None, allow_404: bool = False
+    ) -> requests.Response:
         retries = max(1, self.settings.search.max_retries)
         last_exc: Exception | None = None
 
         for attempt in range(1, retries + 1):
             try:
                 response = self.session.get(url, params=params, timeout=30)
+                if response.status_code in (404, 410) and allow_404:
+                    return response
+
                 if response.status_code == 429:
                     wait_seconds = 10 * attempt
                     logging.warning(
@@ -168,7 +178,17 @@ class HHSearcher:
             return False
         return any(pattern.search(normalized_title) for pattern in self._compiled_role_patterns)
 
-    def _parse_search_page(self, html: str, source_query: str) -> list[dict[str, Any]]:
+    def _is_card_archived(self, card_container: Any) -> bool:
+        if card_container is None:
+            return False
+        if card_container.select_one("[data-qa='vacancy-archived'], [data-qa*='archived']"):
+            return True
+        card_text = self._clean_text(card_container.get_text(" ", strip=True))
+        return bool(self._ARCHIVED_TEXT_RE.search(card_text))
+
+    def _parse_search_page(
+        self, html: str, source_query: str, wave_label: str = ""
+    ) -> list[dict[str, Any]]:
         soup = BeautifulSoup(html, "html.parser")
         cards = soup.select("a[data-qa='serp-item__title']")
         vacancies: list[dict[str, Any]] = []
@@ -182,14 +202,18 @@ class HHSearcher:
             if not vacancy_id:
                 continue
 
+            card_container = card.find_parent(attrs={"data-qa": "vacancy-serp__vacancy"})
+            if card_container is None:
+                card_container = card.find_parent("article") or card.find_parent("div")
+
+            if self._is_card_archived(card_container):
+                logging.debug("Пропущена архивная карточка в выдаче: %s", vacancy_id)
+                continue
+
             title = self._clean_text(card.get_text(" ", strip=True))
             if not self._is_title_relevant(title):
                 logging.debug("Отфильтровано по заголовку: %s", title)
                 continue
-
-            card_container = card.find_parent(attrs={"data-qa": "vacancy-serp__vacancy"})
-            if card_container is None:
-                card_container = card.find_parent("article") or card.find_parent("div")
 
             salary_container = None
             experience_container = None
@@ -210,6 +234,7 @@ class HHSearcher:
                 else ""
             )
 
+            q_tag = f"{source_query} [{wave_label}]" if wave_label else source_query
             vacancies.append(
                 {
                     "vacancy_id": vacancy_id,
@@ -226,8 +251,9 @@ class HHSearcher:
                     "schedule": "",
                     "published_at": "",
                     "url": link,
-                    "source_queries": [source_query],
+                    "source_queries": [q_tag],
                     "raw_text": "",
+                    "is_archived": 0,
                 }
             )
 
@@ -271,8 +297,16 @@ class HHSearcher:
         lines = [self._clean_text(line) for line in raw.splitlines()]
         return "\n".join(line for line in lines if line)
 
+    def _is_page_archived(self, soup: BeautifulSoup) -> bool:
+        if soup.select_one("[data-qa*='archived'], [data-qa='vacancy-closed-warning']"):
+            return True
+        header_area = soup.find(["h1", "main"])
+        sample = self._clean_text(header_area.get_text(" ", strip=True)[:800]) if header_area else ""
+        return bool(self._ARCHIVED_TEXT_RE.search(sample))
+
     def _parse_vacancy_page(self, html: str) -> dict[str, Any]:
         soup = BeautifulSoup(html, "html.parser")
+        is_archived = 1 if self._is_page_archived(soup) else 0
 
         company_el = soup.select_one("[data-qa='vacancy-company-name']")
         company = self._clean_text(company_el.get_text(" ", strip=True)) if company_el else ""
@@ -304,26 +338,67 @@ class HHSearcher:
             "schedule": schedule,
             "published_at": self._extract_published_at(soup),
             "raw_text": self._extract_description(soup),
+            "is_archived": is_archived,
         }
 
     def _load_vacancy_details(self, vacancy: dict[str, Any]) -> dict[str, Any]:
-        response = self._request(vacancy["url"])
+        response = self._request(vacancy["url"], allow_404=True)
+        if response.status_code in (404, 410):
+            return {**vacancy, "is_archived": 1, "status": "archived"}
         details = self._parse_vacancy_page(response.text)
         merged = {**vacancy}
         for key, val in details.items():
             if val not in ("", None):
                 merged[key] = val
+        if merged.get("is_archived"):
+            merged["status"] = "archived"
         return merged
 
-    def search_query(self, query: str) -> list[dict[str, Any]]:
+    def _get_search_waves(self) -> list[dict[str, Any]]:
+        waves = self.settings.search.get("search_waves")
+        if isinstance(waves, list) and waves:
+            parsed: list[dict[str, Any]] = []
+            for w in waves:
+                if isinstance(w, dict):
+                    parsed.append(
+                        {
+                            "label": str(w.get("label") or w.get("area_id") or ""),
+                            "area_id": str(w.get("area_id") or self.settings.search.get("area_id") or "1"),
+                            "pages": int(w.get("pages") or self.settings.search.get("pages") or 1),
+                            "per_page": int(w.get("per_page") or self.settings.search.get("per_page") or 50),
+                        }
+                    )
+            if parsed:
+                return parsed
+
+        return [
+            {
+                "label": "",
+                "area_id": str(self.settings.search.get("area_id") or "1"),
+                "pages": int(self.settings.search.get("pages") or 2),
+                "per_page": int(self.settings.search.get("per_page") or 50),
+            }
+        ]
+
+    def search_query(
+        self,
+        query: str,
+        area_id: str | None = None,
+        pages: int | None = None,
+        per_page: int | None = None,
+        wave_label: str = "",
+    ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         url = f"{self.BASE_URL}/search/vacancy"
+        eff_area = str(area_id or self.settings.search.area_id)
+        eff_pages = int(pages if pages is not None else self.settings.search.pages)
+        eff_per_page = int(per_page if per_page is not None else self.settings.search.per_page)
 
-        for page in range(self.settings.search.pages):
+        for page in range(eff_pages):
             params: dict[str, Any] = {
                 "text": query,
-                "area": self.settings.search.area_id,
-                "per_page": self.settings.search.per_page,
+                "area": eff_area,
+                "per_page": eff_per_page,
                 "page": page,
             }
             if self.settings.search.experience:
@@ -331,7 +406,8 @@ class HHSearcher:
             if self.settings.search.schedule:
                 params["schedule"] = self.settings.search.schedule
 
-            logging.info("Поиск: '%s' | страница %s", query, page)
+            label_prefix = f"[{wave_label}] " if wave_label else ""
+            logging.info("Поиск %s: '%s' | страница %s", label_prefix.strip(), query, page)
             response = self._request(url, params=params)
             soup = BeautifulSoup(response.text, "html.parser")
             raw_cards = soup.select("a[data-qa='serp-item__title']")
@@ -340,7 +416,9 @@ class HHSearcher:
                 logging.info("Карточек больше нет на странице %s по запросу '%s'", page, query)
                 break
 
-            page_results = self._parse_search_page(response.text, source_query=query)
+            page_results = self._parse_search_page(
+                response.text, source_query=query, wave_label=wave_label
+            )
             results.extend(page_results)
             self._sleep()
 
@@ -363,18 +441,27 @@ class HHSearcher:
         if not queries:
             raise ValueError("Не найдено ни одного поискового запроса в профилях.")
 
+        waves = self._get_search_waves()
         vacancies_by_id: dict[str, dict[str, Any]] = {}
 
-        for query in queries:
-            found = self.search_query(query)
-            for item in found:
-                vid = item["vacancy_id"]
-                if vid not in vacancies_by_id:
-                    vacancies_by_id[vid] = item
-                else:
-                    existing_q = vacancies_by_id[vid].setdefault("source_queries", [])
-                    if query not in existing_q:
-                        existing_q.append(query)
+        for wave in waves:
+            for query in queries:
+                found = self.search_query(
+                    query,
+                    area_id=wave["area_id"],
+                    pages=wave["pages"],
+                    per_page=wave["per_page"],
+                    wave_label=wave["label"],
+                )
+                for item in found:
+                    vid = item["vacancy_id"]
+                    if vid not in vacancies_by_id:
+                        vacancies_by_id[vid] = item
+                    else:
+                        existing_q = vacancies_by_id[vid].setdefault("source_queries", [])
+                        for q_item in item.get("source_queries") or []:
+                            if q_item not in existing_q:
+                                existing_q.append(q_item)
 
         vacancies = list(vacancies_by_id.values())
         logging.info("Уникальных вакансий после предфильтра заголовка: %s", len(vacancies))

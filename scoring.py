@@ -10,10 +10,12 @@ _REGEX_META_RE = re.compile(r"[.*+?^${}()|\[\]\\]")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"\s+")
 
-_CIS_MARKERS_RE = re.compile(
+_ABROAD_CIS_MARKERS_RE = re.compile(
     r"\b(беларусь|минск|казахстан|алматы|астана|узбекистан|ташкент|"
     r"армения|ереван|грузия|тбилиси|азербайджан|баку|кыргызстан|бишкек|"
-    r"молдова|кишинев|таджикистан|душанбе|снг|ближн\w*\s+зарубеж\w*)\b",
+    r"молдова|кишинев|таджикистан|душанбе|снг|зарубеж\w*|за\s+рубеж\w*|"
+    r"оаэ|дубай|кипр|турция|стамбул|сербия|белград|израиль|сша|европ\w*|"
+    r"великобритан\w*|лондон|германия|берлин|канада|австралия)\b",
     re.IGNORECASE,
 )
 _MOSCOW_MO_RE = re.compile(
@@ -44,6 +46,10 @@ _CORE_SPORT_DOMAIN_RE = re.compile(
     r"\b(спорт\w*\s+(клуб|федерац\w*|объект\w*|мероприят\w*|проект\w*|маркетинг\w*|директор\w*)|"
     r"федерац\w*\s+\w*\s*спорт\w*|футбольн\w*\s+клуб|хоккейн\w*\s+клуб|спортивн\w*\s+клуб|"
     r"турнир\w*|соревнован\w*|чемпионат\w*|стадион\w*|спорткомплекс\w*|спонсор\w*)\b",
+    re.IGNORECASE,
+)
+_ARCHIVED_STATUS_RE = re.compile(
+    r"(архив|archived|закрыт\w*|неактивн\w*)",
     re.IGNORECASE,
 )
 
@@ -78,7 +84,18 @@ def _humanize_kw(pattern: str, prefix: str, suffix: str = "") -> str:
     return f"{prefix}{compact}{suffix}"
 
 
+def _is_foreign_currency(vacancy: dict[str, Any]) -> bool:
+    curr = str(vacancy.get("salary_currency") or "").strip().lower()
+    if curr in ("usd", "$", "eur", "€"):
+        return True
+    sal_text = str(vacancy.get("salary") or "").lower()
+    return bool(re.search(r"(\$|usd|€|eur)", sal_text))
+
+
 def _extract_salary_net(vacancy: dict[str, Any]) -> float | None:
+    if _is_foreign_currency(vacancy):
+        return None
+
     for key in ("salary_net_avg", "salary_avg_net", "salary_net"):
         val = vacancy.get(key)
         if isinstance(val, (int, float)) and val > 0:
@@ -112,15 +129,21 @@ def _extract_salary_net(vacancy: dict[str, Any]) -> float | None:
 def _geo_salary_threshold(vacancy: dict[str, Any], search_cfg: dict[str, Any]) -> tuple[str, float]:
     moscow_min = float(search_cfg.get("min_salary_moscow_mo", search_cfg.get("min_salary_net", 200000)))
     rf_min = float(search_cfg.get("min_salary_regions_rf", 350000))
-    cis_min = float(search_cfg.get("min_salary_cis", 500000))
+    abroad_min = float(
+        search_cfg.get(
+            "min_salary_abroad",
+            search_cfg.get("min_salary_cis", 500000),
+        )
+    )
 
     area_name = str(vacancy.get("area") or vacancy.get("area_name") or "")
     title = str(vacancy.get("title") or vacancy.get("name") or "")
+    source_q = " ".join(str(q) for q in (vacancy.get("source_queries") or []))
     desc = _strip_html(_get_description_raw(vacancy))
-    geo_haystack = f"{area_name} {title}".lower()
+    geo_haystack = f"{area_name} {title} {source_q}".lower()
 
-    if _CIS_MARKERS_RE.search(geo_haystack) or _CIS_MARKERS_RE.search(desc[:600]):
-        return "СНГ/ближнее зарубежье", cis_min
+    if "зарубеж" in geo_haystack or _ABROAD_CIS_MARKERS_RE.search(geo_haystack) or _ABROAD_CIS_MARKERS_RE.search(desc[:600]):
+        return "зарубеж", abroad_min
     if _MOSCOW_MO_RE.search(geo_haystack):
         return "Москва/МО", moscow_min
     return "регионы РФ", rf_min
@@ -159,6 +182,14 @@ def score_vacancy(
     reasons: list[str] = []
     global_delta = 0.0
 
+    is_archived = bool(vacancy.get("is_archived")) or bool(
+        _ARCHIVED_STATUS_RE.search(str(vacancy.get("status") or ""))
+    )
+    if is_archived:
+        arch_pen = abs(float(config.scoring.get("archived_penalty", 100.0)))
+        global_delta -= arch_pen
+        reasons.append(f"вакансия в архиве/неактивна (-{arch_pen:g})")
+
     for pat, weight in config.global_title_penalties:
         if _compile_kw(pat).search(title):
             global_delta += float(weight)
@@ -196,8 +227,10 @@ def score_vacancy(
     salary_net = _extract_salary_net(vacancy)
     salary_delta = 0.0
 
-    if salary_net is None:
-        reasons.append("з/п не указана (уточнить)")
+    if _is_foreign_currency(vacancy):
+        reasons.append(f"з/п в валюте ({zone_label}, порог от {int(min_needed):,} ₽)")
+    elif salary_net is None:
+        reasons.append(f"з/п не указана (уточнить; порог {zone_label}: от {int(min_needed):,} ₽)".replace(",", " "))
     elif salary_net < hard_floor:
         salary_delta = -below_floor_penalty
         reasons.append(

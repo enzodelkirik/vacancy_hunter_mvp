@@ -19,10 +19,21 @@ def setup_logging() -> None:
     )
 
 
+def _load_stopwords(stopwords_path: str | Path | None) -> set[str]:
+    if not stopwords_path:
+        return set()
+    p = Path(stopwords_path)
+    if not p.exists():
+        return set()
+    lines = p.read_text(encoding="utf-8").splitlines()
+    return {line.strip().lower() for line in lines if line.strip() and not line.strip().startswith("#")}
+
+
 def run_search(settings: Settings) -> None:
     db = VacancyDatabase(settings.paths.db_path)
     searcher = HHSearcher(settings)
-    scorer = VacancyScorer(settings)
+    stopwords = _load_stopwords(settings.paths.get("stopwords_path"))
+    scorer = VacancyScorer(settings, stopwords=stopwords)
     reporter = ReportGenerator(settings)
 
     existing_ids = db.get_existing_ids_with_details()
@@ -47,7 +58,8 @@ def run_search(settings: Settings) -> None:
 
 def run_rescore(settings: Settings) -> None:
     db = VacancyDatabase(settings.paths.db_path)
-    scorer = VacancyScorer(settings)
+    stopwords = _load_stopwords(settings.paths.get("stopwords_path"))
+    scorer = VacancyScorer(settings, stopwords=stopwords)
     reporter = ReportGenerator(settings)
 
     all_vacancies = db.get_all_vacancies()

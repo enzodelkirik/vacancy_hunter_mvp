@@ -13,6 +13,7 @@ from config import SCORING_VERSION, Settings
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
+_ARCHIVED_RE = re.compile(r"(архив|archived|закрыт\w*|неактивн\w*)", re.IGNORECASE)
 _DUTIES_START_RE = re.compile(
     r"(?:^|\n)\s*(?:основные\s+)?(?:обязанност\w*|задач\w*|задачи\s+на\s+позиции|"
     r"чем\s+предстоит\s+заниматься\??|чем\s+нужно\s+заниматься\??|"
@@ -46,6 +47,13 @@ _NOISE_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _MULTI_SPACE_RE = re.compile(r"[ \t]+")
+
+
+def _is_archived_vacancy(vacancy: dict[str, Any]) -> bool:
+    if bool(vacancy.get("is_archived")):
+        return True
+    st = str(vacancy.get("status") or "").strip()
+    return bool(st and _ARCHIVED_RE.search(st))
 
 
 def _clean_url(raw_url: str, vacancy_id: str) -> str:
@@ -183,7 +191,9 @@ class ReportGenerator:
 
         threshold = self.settings.scoring.min_score_to_export
         filtered = [
-            v for v in vacancies if float(v.get("total_score") or 0) >= threshold
+            v
+            for v in vacancies
+            if not _is_archived_vacancy(v) and float(v.get("total_score") or 0) >= threshold
         ]
         filtered.sort(
             key=lambda v: (
@@ -195,7 +205,6 @@ class ReportGenerator:
 
         wb = Workbook()
 
-        # Лист 1: компактная таблица для просмотра
         ws = wb.active
         ws.title = "Vacancies"
 
@@ -300,7 +309,6 @@ class ReportGenerator:
         for col_letter, width in column_widths.items():
             ws.column_dimensions[col_letter].width = width
 
-        # Лист 2: полные технические данные и баллы по профилям
         ws_details = wb.create_sheet(title="Details")
         profile_codes = [p.code for p in self.settings.profiles]
         detail_headers = [
@@ -373,30 +381,33 @@ class ReportGenerator:
         report_path = Path(self.settings.paths.report_path)
         report_path.parent.mkdir(parents=True, exist_ok=True)
 
+        active_vacancies = [v for v in vacancies if not _is_archived_vacancy(v)]
+        archived_count = len(vacancies) - len(active_vacancies)
+
         threshold = self.settings.scoring.min_score_to_export
-        total_count = len(vacancies)
+        total_count = len(active_vacancies)
         with_desc_count = sum(
-            1 for v in vacancies if str(v.get("raw_text") or v.get("description") or "").strip()
+            1 for v in active_vacancies if str(v.get("raw_text") or v.get("description") or "").strip()
         )
         passed_count = sum(
-            1 for v in vacancies if float(v.get("total_score") or 0) >= threshold
+            1 for v in active_vacancies if float(v.get("total_score") or 0) >= threshold
         )
         below_count = total_count - passed_count
 
         resume_counter = Counter(
             str(v.get("recommended_resume_title") or v.get("recommended_resume") or "не определено")
-            for v in vacancies
+            for v in active_vacancies
             if float(v.get("total_score") or 0) >= threshold
         )
         priority_counter = Counter(
-            str(v.get("priority") or "low") for v in vacancies
+            str(v.get("priority") or "low") for v in active_vacancies
         )
         status_counter = Counter(
-            str(v.get("status") or "new") for v in vacancies
+            str(v.get("status") or "new") for v in active_vacancies
         )
 
         sorted_vacancies = sorted(
-            vacancies,
+            active_vacancies,
             key=lambda v: float(v.get("total_score") or 0),
             reverse=True,
         )
@@ -412,7 +423,7 @@ class ReportGenerator:
             "",
             f"- **Версия правил скоринга:** `{SCORING_VERSION}`",
             f"- **Порог выгрузки в Excel (`min_score_to_export`):** `{threshold}`",
-            f"- **Всего вакансий в базе:** `{total_count}`",
+            f"- **Активных вакансий в базе:** `{total_count}` (исключено архивных: `{archived_count}`)",
             f"- **С загруженным описанием:** `{with_desc_count}`",
             f"- **Прошли порог выгрузки:** `{passed_count}`",
             f"- **Ниже порога:** `{below_count}`",
@@ -428,13 +439,13 @@ class ReportGenerator:
         lines.extend(
             [
                 "",
-                "## Распределение по приоритетам (вся база)",
+                "## Распределение по приоритетам (активная база)",
                 "",
                 f"- **high:** {priority_counter.get('high', 0)}",
                 f"- **medium:** {priority_counter.get('medium', 0)}",
                 f"- **low:** {priority_counter.get('low', 0)}",
                 "",
-                "## Распределение по статусам (вся база)",
+                "## Распределение по статусам (активная база)",
                 "",
             ]
         )

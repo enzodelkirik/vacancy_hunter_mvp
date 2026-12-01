@@ -39,6 +39,7 @@ class VacancyDatabase:
                     source_queries TEXT DEFAULT '[]',
                     raw_text TEXT DEFAULT '',
                     details_loaded INTEGER DEFAULT 0,
+                    is_archived INTEGER DEFAULT 0,
                     total_score INTEGER DEFAULT 0,
                     priority TEXT DEFAULT 'low',
                     recommended_resume TEXT DEFAULT '',
@@ -54,6 +55,13 @@ class VacancyDatabase:
                 )
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(vacancies)").fetchall()
+            }
+            if "is_archived" not in cols:
+                conn.execute("ALTER TABLE vacancies ADD COLUMN is_archived INTEGER DEFAULT 0")
+
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_vacancies_score ON vacancies(total_score DESC)"
             )
@@ -98,6 +106,7 @@ class VacancyDatabase:
         gross_int = None if gross_val is None else (1 if gross_val else 0)
         raw_text = str(vacancy.get("raw_text") or "").strip()
         details_loaded = 1 if raw_text else int(bool(vacancy.get("details_loaded", 0)))
+        is_archived = 1 if vacancy.get("is_archived") else 0
 
         profile_scores = vacancy.get("profile_scores") or {}
         if not isinstance(profile_scores, str):
@@ -105,23 +114,24 @@ class VacancyDatabase:
 
         with self._connect() as conn:
             existing = conn.execute(
-                "SELECT source_queries, raw_text, details_loaded, status, date_found, date_reviewed "
+                "SELECT source_queries, raw_text, details_loaded, is_archived, status, date_found, date_reviewed "
                 "FROM vacancies WHERE vacancy_id = ?",
                 (vacancy_id,),
             ).fetchone()
 
             if existing is None:
+                status_val = "archived" if is_archived else str(vacancy.get("status") or "new")
                 conn.execute(
                     """
                     INSERT INTO vacancies (
                         vacancy_id, title, company, salary, salary_from, salary_to,
                         salary_currency, salary_gross, area, experience, employment,
                         schedule, published_at, url, source_queries, raw_text,
-                        details_loaded, total_score, priority, recommended_resume,
+                        details_loaded, is_archived, total_score, priority, recommended_resume,
                         recommended_resume_title, profile_scores, matched_keywords,
                         stopwords, scoring_version, status, date_found, date_reviewed,
                         updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         vacancy_id,
@@ -141,7 +151,8 @@ class VacancyDatabase:
                         self._merge_queries("[]", incoming_queries),
                         raw_text,
                         details_loaded,
-                        int(vacancy.get("total_score") or 0),
+                        is_archived,
+                        int(round(float(vacancy.get("total_score") or 0))),
                         str(vacancy.get("priority") or "low"),
                         str(vacancy.get("recommended_resume") or ""),
                         str(vacancy.get("recommended_resume_title") or ""),
@@ -149,7 +160,7 @@ class VacancyDatabase:
                         str(vacancy.get("matched_keywords") or ""),
                         str(vacancy.get("stopwords") or ""),
                         str(vacancy.get("scoring_version") or ""),
-                        str(vacancy.get("status") or "new"),
+                        status_val,
                         str(vacancy.get("date_found") or now),
                         str(vacancy.get("date_reviewed") or ""),
                         now,
@@ -161,6 +172,8 @@ class VacancyDatabase:
                 )
                 effective_raw_text = raw_text or existing["raw_text"]
                 effective_details = 1 if effective_raw_text else existing["details_loaded"]
+                effective_archived = 1 if (is_archived or existing["is_archived"]) else 0
+                effective_status = "archived" if effective_archived else existing["status"]
 
                 conn.execute(
                     """
@@ -181,6 +194,7 @@ class VacancyDatabase:
                         source_queries = ?,
                         raw_text = ?,
                         details_loaded = ?,
+                        is_archived = ?,
                         total_score = ?,
                         priority = ?,
                         recommended_resume = ?,
@@ -189,6 +203,7 @@ class VacancyDatabase:
                         matched_keywords = ?,
                         stopwords = ?,
                         scoring_version = ?,
+                        status = ?,
                         updated_at = ?
                     WHERE vacancy_id = ?
                     """,
@@ -209,7 +224,8 @@ class VacancyDatabase:
                         merged_queries,
                         effective_raw_text,
                         effective_details,
-                        int(vacancy.get("total_score") or 0),
+                        effective_archived,
+                        int(round(float(vacancy.get("total_score") or 0))),
                         str(vacancy.get("priority") or "low"),
                         str(vacancy.get("recommended_resume") or ""),
                         str(vacancy.get("recommended_resume_title") or ""),
@@ -217,6 +233,7 @@ class VacancyDatabase:
                         str(vacancy.get("matched_keywords") or ""),
                         str(vacancy.get("stopwords") or ""),
                         str(vacancy.get("scoring_version") or ""),
+                        effective_status,
                         now,
                         vacancy_id,
                     ),
@@ -244,7 +261,7 @@ class VacancyDatabase:
                 WHERE vacancy_id = ?
                 """,
                 (
-                    int(score_result.get("total_score") or 0),
+                    int(round(float(score_result.get("total_score") or 0))),
                     str(score_result.get("priority") or "low"),
                     str(score_result.get("recommended_resume") or ""),
                     str(score_result.get("recommended_resume_title") or ""),
@@ -260,7 +277,7 @@ class VacancyDatabase:
     def get_existing_ids_with_details(self) -> set[str]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT vacancy_id FROM vacancies WHERE details_loaded = 1"
+                "SELECT vacancy_id FROM vacancies WHERE details_loaded = 1 AND COALESCE(is_archived, 0) = 0"
             ).fetchall()
             return {row["vacancy_id"] for row in rows}
 
@@ -276,6 +293,7 @@ class VacancyDatabase:
         item = dict(row)
         gross = item.get("salary_gross")
         item["salary_gross"] = None if gross is None else bool(gross)
+        item["is_archived"] = bool(item.get("is_archived", 0))
         try:
             item["source_queries"] = json.loads(item.get("source_queries") or "[]")
         except json.JSONDecodeError:
