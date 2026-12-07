@@ -1,9 +1,20 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+
+
+VALID_STATUSES = {"new", "applied", "rejected", "skip", "hold"}
+
+
+def normalize_company_title_key(company: Any, title: Any) -> str:
+    c = re.sub(r"\s+", " ", str(company or "").strip().lower())
+    t = re.sub(r"\s+", " ", str(title or "").strip().lower())
+    return f"{c}||{t}"
 
 
 class VacancyDatabase:
@@ -39,8 +50,7 @@ class VacancyDatabase:
                     source_queries TEXT DEFAULT '[]',
                     raw_text TEXT DEFAULT '',
                     details_loaded INTEGER DEFAULT 0,
-                    is_archived INTEGER DEFAULT 0,
-                    total_score INTEGER DEFAULT 0,
+                    total_score REAL DEFAULT 0,
                     priority TEXT DEFAULT 'low',
                     recommended_resume TEXT DEFAULT '',
                     recommended_resume_title TEXT DEFAULT '',
@@ -55,251 +65,262 @@ class VacancyDatabase:
                 )
                 """
             )
-            cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(vacancies)").fetchall()
-            }
-            if "is_archived" not in cols:
-                conn.execute("ALTER TABLE vacancies ADD COLUMN is_archived INTEGER DEFAULT 0")
-
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_vacancies_score ON vacancies(total_score DESC)"
+                """
+                CREATE TABLE IF NOT EXISTS reviewed_registry (
+                    registry_key TEXT PRIMARY KEY,
+                    vacancy_id TEXT DEFAULT '',
+                    company TEXT DEFAULT '',
+                    title TEXT DEFAULT '',
+                    status TEXT NOT NULL,
+                    reviewed_at TEXT NOT NULL
+                )
+                """
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_vacancies_status ON vacancies(status)"
-            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_vacancies_score ON vacancies(total_score DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_vacancies_status ON vacancies(status)")
 
     @staticmethod
     def _now_iso() -> str:
         return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
     @staticmethod
-    def _merge_queries(existing_json: str, new_queries: list[str]) -> str:
-        try:
-            current = json.loads(existing_json or "[]")
-            if not isinstance(current, list):
-                current = []
-        except json.JSONDecodeError:
-            current = []
+    def _normalize_status(status: Any) -> str:
+        st = str(status or "new").strip().lower()
+        return st if st in VALID_STATUSES else "new"
 
-        seen = set(current)
-        for q in new_queries:
-            q_clean = str(q or "").strip()
-            if q_clean and q_clean not in seen:
-                current.append(q_clean)
-                seen.add(q_clean)
+    def get_existing_ids_with_details(self) -> set[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT vacancy_id FROM vacancies WHERE raw_text != '' OR details_loaded = 1"
+            ).fetchall()
+        return {str(r["vacancy_id"]) for r in rows}
 
-        return json.dumps(current, ensure_ascii=False)
+    def get_reviewed_company_title_map(self) -> dict[str, str]:
+        mapping: dict[str, str] = {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT company, title, status FROM vacancies WHERE COALESCE(status, 'new') != 'new'"
+            ).fetchall()
+            for r in rows:
+                k = normalize_company_title_key(r["company"], r["title"])
+                if k != "||":
+                    mapping[k] = self._normalize_status(r["status"])
 
-    def upsert_vacancy(self, vacancy: dict) -> None:
+            reg_rows = conn.execute("SELECT registry_key, company, title, status FROM reviewed_registry").fetchall()
+            for r in reg_rows:
+                st = self._normalize_status(r["status"])
+                if st != "new":
+                    k = r["registry_key"] or normalize_company_title_key(r["company"], r["title"])
+                    if k and k != "||":
+                        mapping[k] = st
+        return mapping
+
+    def set_status(self, vacancy_id: str, status: str) -> None:
+        norm = self._normalize_status(status)
         now = self._now_iso()
-        vacancy_id = str(vacancy["vacancy_id"])
+        reviewed = now if norm != "new" else ""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT vacancy_id, company, title FROM vacancies WHERE vacancy_id = ?",
+                (str(vacancy_id),),
+            ).fetchone()
+            conn.execute(
+                """
+                UPDATE vacancies
+                SET status = ?, date_reviewed = CASE WHEN ? != '' THEN ? ELSE date_reviewed END, updated_at = ?
+                WHERE vacancy_id = ?
+                """,
+                (norm, reviewed, reviewed, now, str(vacancy_id)),
+            )
+            if row and norm != "new":
+                key = normalize_company_title_key(row["company"], row["title"])
+                if key != "||":
+                    conn.execute(
+                        """
+                        INSERT INTO reviewed_registry (registry_key, vacancy_id, company, title, status, reviewed_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(registry_key) DO UPDATE SET
+                            vacancy_id = excluded.vacancy_id,
+                            status = excluded.status,
+                            reviewed_at = excluded.reviewed_at
+                        """,
+                        (key, str(vacancy_id), str(row["company"] or ""), str(row["title"] or ""), norm, now),
+                    )
 
-        incoming_queries = vacancy.get("source_queries")
-        if isinstance(incoming_queries, str):
-            incoming_queries = [incoming_queries]
-        elif not isinstance(incoming_queries, list):
-            single_q = vacancy.get("source_query")
-            incoming_queries = [single_q] if single_q else []
+    def set_statuses_bulk(self, mapping: dict[str, str]) -> int:
+        updated = 0
+        for vid, st in mapping.items():
+            self.set_status(str(vid), str(st))
+            updated += 1
+        return updated
 
-        gross_val = vacancy.get("salary_gross")
-        gross_int = None if gross_val is None else (1 if gross_val else 0)
-        raw_text = str(vacancy.get("raw_text") or "").strip()
-        details_loaded = 1 if raw_text else int(bool(vacancy.get("details_loaded", 0)))
-        is_archived = 1 if vacancy.get("is_archived") else 0
+    def upsert_vacancy(self, item: dict[str, Any]) -> None:
+        vid = str(item["vacancy_id"])
+        now = self._now_iso()
+        source_queries = item.get("source_queries", [])
+        if not isinstance(source_queries, str):
+            source_queries = json.dumps(source_queries, ensure_ascii=False)
 
-        profile_scores = vacancy.get("profile_scores") or {}
+        profile_scores = item.get("profile_scores", {})
         if not isinstance(profile_scores, str):
             profile_scores = json.dumps(profile_scores, ensure_ascii=False)
+
+        raw_text = str(item.get("raw_text") or "")
+        details_loaded = 1 if raw_text.strip() else int(item.get("details_loaded") or 0)
+        total_score = float(item.get("total_score", item.get("score", 0.0)) or 0.0)
+        salary_gross_raw = item.get("salary_gross")
+        salary_gross = 1 if salary_gross_raw is True else (0 if salary_gross_raw is False else None)
+
+        company_str = str(item.get("company") or "")
+        title_str = str(item.get("title") or "")
+        ct_key = normalize_company_title_key(company_str, title_str)
 
         with self._connect() as conn:
             existing = conn.execute(
-                "SELECT source_queries, raw_text, details_loaded, is_archived, status, date_found, date_reviewed "
-                "FROM vacancies WHERE vacancy_id = ?",
-                (vacancy_id,),
+                "SELECT status, date_found, date_reviewed FROM vacancies WHERE vacancy_id = ?",
+                (vid,),
             ).fetchone()
 
-            if existing is None:
-                status_val = "archived" if is_archived else str(vacancy.get("status") or "new")
-                conn.execute(
-                    """
-                    INSERT INTO vacancies (
-                        vacancy_id, title, company, salary, salary_from, salary_to,
-                        salary_currency, salary_gross, area, experience, employment,
-                        schedule, published_at, url, source_queries, raw_text,
-                        details_loaded, is_archived, total_score, priority, recommended_resume,
-                        recommended_resume_title, profile_scores, matched_keywords,
-                        stopwords, scoring_version, status, date_found, date_reviewed,
-                        updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        vacancy_id,
-                        str(vacancy.get("title") or "").strip(),
-                        str(vacancy.get("company") or "").strip(),
-                        str(vacancy.get("salary") or "").strip(),
-                        vacancy.get("salary_from"),
-                        vacancy.get("salary_to"),
-                        str(vacancy.get("salary_currency") or "").strip(),
-                        gross_int,
-                        str(vacancy.get("area") or "").strip(),
-                        str(vacancy.get("experience") or "").strip(),
-                        str(vacancy.get("employment") or "").strip(),
-                        str(vacancy.get("schedule") or "").strip(),
-                        str(vacancy.get("published_at") or "").strip(),
-                        str(vacancy.get("url") or "").strip(),
-                        self._merge_queries("[]", incoming_queries),
-                        raw_text,
-                        details_loaded,
-                        is_archived,
-                        int(round(float(vacancy.get("total_score") or 0))),
-                        str(vacancy.get("priority") or "low"),
-                        str(vacancy.get("recommended_resume") or ""),
-                        str(vacancy.get("recommended_resume_title") or ""),
-                        profile_scores,
-                        str(vacancy.get("matched_keywords") or ""),
-                        str(vacancy.get("stopwords") or ""),
-                        str(vacancy.get("scoring_version") or ""),
-                        status_val,
-                        str(vacancy.get("date_found") or now),
-                        str(vacancy.get("date_reviewed") or ""),
-                        now,
-                    ),
-                )
+            reg_row = None
+            if ct_key != "||":
+                reg_row = conn.execute(
+                    "SELECT status FROM reviewed_registry WHERE registry_key = ?",
+                    (ct_key,),
+                ).fetchone()
+
+            if existing:
+                prev_status = self._normalize_status(existing["status"])
+                incoming_status = self._normalize_status(item.get("status"))
+                status = incoming_status if "status" in item and incoming_status != "new" else prev_status
+                if status == "new" and reg_row:
+                    status = self._normalize_status(reg_row["status"])
+                date_found = existing["date_found"] or now
+                date_reviewed = existing["date_reviewed"] or (now if status != "new" else "")
             else:
-                merged_queries = self._merge_queries(
-                    existing["source_queries"], incoming_queries
-                )
-                effective_raw_text = raw_text or existing["raw_text"]
-                effective_details = 1 if effective_raw_text else existing["details_loaded"]
-                effective_archived = 1 if (is_archived or existing["is_archived"]) else 0
-                effective_status = "archived" if effective_archived else existing["status"]
+                incoming_status = self._normalize_status(item.get("status"))
+                if incoming_status != "new":
+                    status = incoming_status
+                elif reg_row:
+                    status = self._normalize_status(reg_row["status"])
+                else:
+                    status = "new"
+                date_found = item.get("date_found") or now
+                date_reviewed = item.get("date_reviewed") or (now if status != "new" else "")
 
-                conn.execute(
-                    """
-                    UPDATE vacancies SET
-                        title = COALESCE(NULLIF(?, ''), title),
-                        company = COALESCE(NULLIF(?, ''), company),
-                        salary = COALESCE(NULLIF(?, ''), salary),
-                        salary_from = COALESCE(?, salary_from),
-                        salary_to = COALESCE(?, salary_to),
-                        salary_currency = COALESCE(NULLIF(?, ''), salary_currency),
-                        salary_gross = COALESCE(?, salary_gross),
-                        area = COALESCE(NULLIF(?, ''), area),
-                        experience = COALESCE(NULLIF(?, ''), experience),
-                        employment = COALESCE(NULLIF(?, ''), employment),
-                        schedule = COALESCE(NULLIF(?, ''), schedule),
-                        published_at = COALESCE(NULLIF(?, ''), published_at),
-                        url = COALESCE(NULLIF(?, ''), url),
-                        source_queries = ?,
-                        raw_text = ?,
-                        details_loaded = ?,
-                        is_archived = ?,
-                        total_score = ?,
-                        priority = ?,
-                        recommended_resume = ?,
-                        recommended_resume_title = ?,
-                        profile_scores = ?,
-                        matched_keywords = ?,
-                        stopwords = ?,
-                        scoring_version = ?,
-                        status = ?,
-                        updated_at = ?
-                    WHERE vacancy_id = ?
-                    """,
-                    (
-                        str(vacancy.get("title") or "").strip(),
-                        str(vacancy.get("company") or "").strip(),
-                        str(vacancy.get("salary") or "").strip(),
-                        vacancy.get("salary_from"),
-                        vacancy.get("salary_to"),
-                        str(vacancy.get("salary_currency") or "").strip(),
-                        gross_int,
-                        str(vacancy.get("area") or "").strip(),
-                        str(vacancy.get("experience") or "").strip(),
-                        str(vacancy.get("employment") or "").strip(),
-                        str(vacancy.get("schedule") or "").strip(),
-                        str(vacancy.get("published_at") or "").strip(),
-                        str(vacancy.get("url") or "").strip(),
-                        merged_queries,
-                        effective_raw_text,
-                        effective_details,
-                        effective_archived,
-                        int(round(float(vacancy.get("total_score") or 0))),
-                        str(vacancy.get("priority") or "low"),
-                        str(vacancy.get("recommended_resume") or ""),
-                        str(vacancy.get("recommended_resume_title") or ""),
-                        profile_scores,
-                        str(vacancy.get("matched_keywords") or ""),
-                        str(vacancy.get("stopwords") or ""),
-                        str(vacancy.get("scoring_version") or ""),
-                        effective_status,
-                        now,
-                        vacancy_id,
-                    ),
+            conn.execute(
+                """
+                INSERT INTO vacancies (
+                    vacancy_id, title, company, salary, salary_from, salary_to,
+                    salary_currency, salary_gross, area, experience, employment,
+                    schedule, published_at, url, source_queries, raw_text,
+                    details_loaded, total_score, priority, recommended_resume,
+                    recommended_resume_title, profile_scores, matched_keywords,
+                    stopwords, scoring_version, status, date_found, date_reviewed, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
+                ON CONFLICT(vacancy_id) DO UPDATE SET
+                    title = excluded.title,
+                    company = CASE WHEN excluded.company != '' THEN excluded.company ELSE vacancies.company END,
+                    salary = CASE WHEN excluded.salary != '' THEN excluded.salary ELSE vacancies.salary END,
+                    salary_from = COALESCE(excluded.salary_from, vacancies.salary_from),
+                    salary_to = COALESCE(excluded.salary_to, vacancies.salary_to),
+                    salary_currency = CASE WHEN excluded.salary_currency != '' THEN excluded.salary_currency ELSE vacancies.salary_currency END,
+                    salary_gross = COALESCE(excluded.salary_gross, vacancies.salary_gross),
+                    area = CASE WHEN excluded.area != '' THEN excluded.area ELSE vacancies.area END,
+                    experience = CASE WHEN excluded.experience != '' THEN excluded.experience ELSE vacancies.experience END,
+                    employment = CASE WHEN excluded.employment != '' THEN excluded.employment ELSE vacancies.employment END,
+                    schedule = CASE WHEN excluded.schedule != '' THEN excluded.schedule ELSE vacancies.schedule END,
+                    published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE vacancies.published_at END,
+                    url = excluded.url,
+                    source_queries = excluded.source_queries,
+                    raw_text = CASE WHEN excluded.raw_text != '' THEN excluded.raw_text ELSE vacancies.raw_text END,
+                    details_loaded = CASE WHEN excluded.details_loaded = 1 THEN 1 ELSE vacancies.details_loaded END,
+                    total_score = excluded.total_score,
+                    priority = excluded.priority,
+                    recommended_resume = excluded.recommended_resume,
+                    recommended_resume_title = excluded.recommended_resume_title,
+                    profile_scores = excluded.profile_scores,
+                    matched_keywords = excluded.matched_keywords,
+                    stopwords = excluded.stopwords,
+                    scoring_version = excluded.scoring_version,
+                    status = excluded.status,
+                    date_reviewed = excluded.date_reviewed,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    vid,
+                    title_str,
+                    company_str,
+                    str(item.get("salary") or ""),
+                    item.get("salary_from"),
+                    item.get("salary_to"),
+                    str(item.get("salary_currency") or ""),
+                    salary_gross,
+                    str(item.get("area") or ""),
+                    str(item.get("experience") or ""),
+                    str(item.get("employment") or ""),
+                    str(item.get("schedule") or ""),
+                    str(item.get("published_at") or ""),
+                    str(item.get("url") or f"https://hh.ru/vacancy/{vid}"),
+                    source_queries,
+                    raw_text,
+                    details_loaded,
+                    total_score,
+                    str(item.get("priority") or "low"),
+                    str(item.get("recommended_resume") or item.get("best_profile_name") or ""),
+                    str(item.get("recommended_resume_title") or item.get("best_profile_name") or ""),
+                    profile_scores,
+                    str(item.get("matched_keywords") or item.get("reasons") or ""),
+                    str(item.get("stopwords") or ""),
+                    str(item.get("scoring_version") or ""),
+                    status,
+                    date_found,
+                    date_reviewed,
+                    now,
+                ),
+            )
 
-    def update_score(self, vacancy_id: str, score_result: dict) -> None:
+    def update_score(self, vacancy_id: str, score_data: dict[str, Any]) -> None:
         now = self._now_iso()
-        profile_scores = score_result.get("profile_scores") or {}
+        profile_scores = score_data.get("profile_scores", {})
         if not isinstance(profile_scores, str):
             profile_scores = json.dumps(profile_scores, ensure_ascii=False)
+        total_score = float(score_data.get("total_score", score_data.get("score", 0.0)) or 0.0)
 
         with self._connect() as conn:
             conn.execute(
                 """
-                UPDATE vacancies SET
-                    total_score = ?,
+                UPDATE vacancies
+                SET total_score = ?,
                     priority = ?,
                     recommended_resume = ?,
                     recommended_resume_title = ?,
                     profile_scores = ?,
                     matched_keywords = ?,
-                    stopwords = ?,
                     scoring_version = ?,
                     updated_at = ?
                 WHERE vacancy_id = ?
                 """,
                 (
-                    int(round(float(score_result.get("total_score") or 0))),
-                    str(score_result.get("priority") or "low"),
-                    str(score_result.get("recommended_resume") or ""),
-                    str(score_result.get("recommended_resume_title") or ""),
+                    total_score,
+                    str(score_data.get("priority") or "low"),
+                    str(score_data.get("recommended_resume") or score_data.get("best_profile_name") or ""),
+                    str(score_data.get("recommended_resume_title") or score_data.get("best_profile_name") or ""),
                     profile_scores,
-                    str(score_result.get("matched_keywords") or ""),
-                    str(score_result.get("stopwords") or ""),
-                    str(score_result.get("scoring_version") or ""),
+                    str(score_data.get("matched_keywords") or score_data.get("reasons") or ""),
+                    str(score_data.get("scoring_version") or ""),
                     now,
                     str(vacancy_id),
                 ),
             )
 
-    def get_existing_ids_with_details(self) -> set[str]:
+    def get_all_vacancies(self, include_handled: bool = True) -> list[dict[str, Any]]:
+        query = "SELECT * FROM vacancies"
+        if not include_handled:
+            query += " WHERE COALESCE(status, 'new') NOT IN ('applied', 'rejected', 'skip', 'hold')"
+        query += " ORDER BY total_score DESC"
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT vacancy_id FROM vacancies WHERE details_loaded = 1 AND COALESCE(is_archived, 0) = 0"
-            ).fetchall()
-            return {row["vacancy_id"] for row in rows}
-
-    def get_all_vacancies(self) -> list[dict]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM vacancies ORDER BY total_score DESC, updated_at DESC"
-            ).fetchall()
-            return [self._row_to_dict(row) for row in rows]
-
-    @staticmethod
-    def _row_to_dict(row: sqlite3.Row) -> dict:
-        item = dict(row)
-        gross = item.get("salary_gross")
-        item["salary_gross"] = None if gross is None else bool(gross)
-        item["is_archived"] = bool(item.get("is_archived", 0))
-        try:
-            item["source_queries"] = json.loads(item.get("source_queries") or "[]")
-        except json.JSONDecodeError:
-            item["source_queries"] = []
-        try:
-            item["profile_scores"] = json.loads(item.get("profile_scores") or "{}")
-        except json.JSONDecodeError:
-            item["profile_scores"] = {}
-        return item
+            rows = conn.execute(query).fetchall()
+        return [dict(r) for r in rows]

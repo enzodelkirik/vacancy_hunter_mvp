@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
 
-SCORING_VERSION: str = "mvp-5resumes-v4"
+SCORING_VERSION: str = "mvp-5resumes-v7.2"
 
 
 class _AttrDict(dict[str, Any]):
@@ -36,55 +37,12 @@ def _to_attr_dict(data: dict[str, Any]) -> _AttrDict:
     return result
 
 
-_DEV_CONST_DESIGN_RE = (
-    r"проектирован\w*|проектн\w*\s+институт\w*|проектно-сметн\w*|проектно\s+сметн\w*|\bпсд\b|"
-    r"девелопмент\w*|девелоперск\w*|застройщик\w*|агентств\w*\s+недвижим\w*|риэлтор\w*|"
-    r"недвижим\w*|новострой\w*|\bжк\b|элитн\w*\s+недвижим\w*|коммерческ\w*\s+недвижим\w*|"
-    r"строительств\w*|строительн\w*|\bсмр\b|\bпгс\b|объект\w*\s+специальн\w*\s+назначени\w*|"
-    r"в\s+управляющ\w*\s+компан\w*\s+от\s+\d+|понимани\w*\s+строительн\w*"
-)
-
-_OIL_ENERGY_MINING_RE = (
-    r"бурен\w*|нефтегаз\w*|энергетик\w*|горн\w*|\bтэц\b|\bгрэс\b|трубн\w*|сфер\w*\s+бурени\w*"
-)
-
-_INFOSEC_RE = (
-    r"информационн\w*\s+безопасност\w*|кибербезопасн\w*|инфосек|\bsoc\b|\bsiem\b|\bdlp\b|"
-    r"\bedr\b|pentest|пентест|уязвимост\w*|152-фз|защит\w*\s+информац\w*"
-)
-
-_ASSISTANT_RE = (
-    r"\bассистент\w*|\bпомощник\w*|ассистент\w*\s+руководител\w*|бизнес-ассистент\w*"
-)
-
-_PR_MARKETING_RE = (
-    r"\bpr\b|пиар|\bsmm\b|маркетолог\w*|директор\s+по\s+маркетингу|реклам\w*"
-)
-
-_EXTRA_NOISE_RE = (
-    r"ночн\w*\s+клуб\w*|православн\w*|кварцев\w*\s+пес\w*|обогащен\w*\s+руд\w*|"
-    r"алмазн\w*\s+резк\w*|натяжн\w*\s+потолк\w*|автозапчаст\w*|детейлинг\w*|"
-    r"ai-видеопродакшн\w*|видеопродакшн\w*|вендинг\w*|\bvending\b"
-)
-
-
 DEFAULT_CONFIG: dict[str, Any] = {
     "scoring_version": SCORING_VERSION,
     "search": {
-        "area_id": "1",
-        "search_waves": [
-            {"label": "Москва", "area_id": "1", "pages": 2, "per_page": 50},
-            {"label": "Регионы РФ", "area_id": "113", "pages": 1, "per_page": 50},
-            {"label": "СНГ / Зарубеж", "area_id": "1001", "pages": 1, "per_page": 50},
-        ],
-        "abroad_queries": [
-            "спортивный директор",
-            "руководитель спортивных проектов",
-            "операционный директор",
-            "комплаенс проверка контрагентов",
-            "работа с ключевыми клиентами корпоративные",
-        ],
+        "area_id": "113",
         "pages": 2,
+        "pages_per_query": 2,
         "per_page": 50,
         "experience": "",
         "schedule": "",
@@ -92,280 +50,41 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "min_salary_net": 200000,
         "min_salary_moscow_mo": 200000,
         "min_salary_regions_rf": 350000,
-        "min_salary_abroad": 500000,
         "min_salary_cis": 500000,
-        "request_delay_min": 1.8,
-        "request_delay_max": 3.2,
-        "max_retries": 3,
+        "request_delay_min": 0.35,
+        "request_delay_max": 0.85,
+        "connect_timeout": 4.0,
+        "read_timeout": 10.0,
+        "max_retries": 2,
+        "queries": [],
     },
     "scoring": {
-        "min_score_to_export": 18,
-        "priority_high": 25,
-        "priority_medium": 18,
-        "below_floor_penalty": 25.0,
-        "archived_penalty": 100.0,
+        "min_score_to_export": 45,
+        "priority_high": 65,
+        "priority_medium": 40,
+        "below_floor_penalty": 12.0,
+        "moscow_below_threshold_penalty": 14.0,
+        "region_below_threshold_penalty": 28.0,
+        "cis_below_threshold_penalty": 20.0,
+        "missing_salary_penalty": 8.0,
+        "region_no_remote_reloc_penalty": 10.0,
+        "bank_fx_compliance_penalty": 14.0,
+        "sport_retail_penalty": 16.0,
+        "barrier_penalty": 14.0,
+        "junior_sales_penalty": 12.0,
+        "mgmt_coord_bonus_cap": 14.0,
     },
     "paths": {
         "db_path": "data/vacancies_mvp.db",
         "excel_path": "output/vacancies_mvp.xlsx",
         "report_path": "output/report_mvp.md",
         "stopwords_path": "config/stopwords.txt",
+        "logs_dir": "logs",
     },
-    "queries": [
-        "спортивный директор",
-        "руководитель спортивных проектов",
-        "руководитель спортивного объекта",
-        "организация спортивных мероприятий",
-        "спортивный маркетинг партнерство",
-        "работа с федерациями спорт",
-        "хоккейный клуб футбольный клуб руководитель",
-        "проверка контрагентов безопасность",
-        "комплаенс проверка контрагентов",
-        "кадровая безопасность экономическая безопасность",
-        "развитие партнерской сети",
-        "работа с ключевыми клиентами корпоративные",
-        "руководитель направления тендеры контракты",
-        "операционный руководитель проекты регламенты",
-    ],
-    "profiles": {
-        1: {
-            "id": 1,
-            "code": "P1_SPORT_PROJ",
-            "title": "1. Спорт: проекты, клубы, федерации и мероприятия",
-            "name": "1. Спорт: проекты, клубы, федерации и мероприятия",
-            "priority_weight": 1.30,
-            "allowed_formats": ["офис", "гибрид", "разъездной", "командировки", "вахта", "удаленка", "не указан"],
-            "queries": [
-                "спортивный директор",
-                "руководитель спортивных проектов",
-                "организация спортивных мероприятий",
-                "работа с федерациями спорт",
-                "хоккейный клуб футбольный клуб руководитель",
-            ],
-            "title_boost": [
-                ("спорт", 5.0),
-                ("спортивн", 5.0),
-                ("хокке", 5.5),
-                ("футбол", 5.5),
-                ("теннис", 5.0),
-                ("федерац", 5.0),
-                ("клуб", 4.0),
-                ("турнир", 4.0),
-                ("мероприят", 3.5),
-                ("event", 3.5),
-            ],
-            "body_boost": [
-                ("спортивн.*объект|спортсооружен", 4.0),
-                ("федерац.*(фигурн|легк|футбол|хокке|теннис|спорт)", 4.5),
-                ("хокке.*клуб|футбол.*клуб|спортивн.*клуб|фк|хк", 4.5),
-                ("соревнован|турнир|матч|сбор|чемпионат", 3.5),
-                ("мероприят|ивент|event", 2.5),
-                ("подрядчик|площадк|арен", 2.0),
-                ("командировк|выезд", 2.0),
-            ],
-            "negative": [
-                ("холодн.*звонк", 8.0),
-                ("кадров.*делопроизводств|кдп", 7.0),
-                ("гнб|буров\\w*\\s+(работ|раствор|комплекс|установк)|autocad|мособлэнерго", 9.0),
-                ("руководитель\\s+отдела\\s+продаж|\\bроп\\b", 9.0),
-                ("гольф-индустр\\w*|в\\s+гольф\\w*|спортивн\\w*\\s+покер\\w*|покерн\\w*\\s+клуб\\w*|рынк\\w*\\s+спортивн\\w*\\s+покер\\w*|падел\\w*|биомеханик\\w*|биохими\\w*|диетолог\\w*|\\bпгс\\b|строительн\\w*\\s+образован\\w*|строительн\\w*\\s+процесс\\w*|понимани\\w*\\s+строительн\\w*|\\bсмр\\b", 12.0),
-                (_ASSISTANT_RE, 12.0),
-                (_PR_MARKETING_RE, 11.0),
-                (_EXTRA_NOISE_RE, 11.0),
-            ],
-        },
-        2: {
-            "id": 2,
-            "code": "P2_SPORT_OBJ",
-            "title": "2. Спорт: объекты, партнёрства и спонсорство",
-            "name": "2. Спорт: объекты, партнёрства и спонсорство",
-            "priority_weight": 1.25,
-            "allowed_formats": ["офис", "гибрид", "разъездной", "командировки", "вахта", "удаленка", "не указан"],
-            "queries": [
-                "руководитель спортивного объекта",
-                "спортивный маркетинг партнерство",
-                "спонсорство спорт партнерство",
-                "управление спортивным комплексом",
-            ],
-            "title_boost": [
-                ("спорт", 4.5),
-                ("спортивн", 4.5),
-                ("партнер", 4.0),
-                ("спонсор", 5.0),
-                ("объект", 3.5),
-                ("площадк", 3.5),
-            ],
-            "body_boost": [
-                ("спонсор.*|партнер.*спорт|спортивн.*партнер", 5.0),
-                ("спортивн.*объект|стадион|дворец спорт|ледов|спорткомплекс", 4.5),
-                ("переговор|презентац|коммерческ.*предложен", 3.0),
-                ("подрядчик|арендатор", 2.5),
-                ("командировк|выезд", 2.0),
-            ],
-            "negative": [
-                ("холодн.*звонк", 8.0),
-                ("кадров.*делопроизводств|кдп", 7.0),
-                ("гнб|буров\\w*\\s+(работ|раствор|комплекс|установк)|autocad|мособлэнерго", 9.0),
-                ("руководитель\\s+отдела\\s+продаж|\\bроп\\b", 9.0),
-                ("гольф-индустр\\w*|в\\s+гольф\\w*|спортивн\\w*\\s+покер\\w*|покерн\\w*\\s+клуб\\w*|падел\\w*|биомеханик\\w*|биохими\\w*|диетолог\\w*|\\bпгс\\b|строительн\\w*\\s+образован\\w*|строительн\\w*\\s+процесс\\w*|понимани\\w*\\s+строительн\\w*|\\bсмр\\b", 12.0),
-                (_ASSISTANT_RE, 12.0),
-                (_PR_MARKETING_RE, 11.0),
-                (_EXTRA_NOISE_RE, 11.0),
-            ],
-        },
-        3: {
-            "id": 3,
-            "code": "P3_SEC_COMP",
-            "title": "3. Проверка контрагентов, экономическая и кадровая безопасность",
-            "name": "3. Проверка контрагентов, экономическая и кадровая безопасность",
-            "priority_weight": 1.15,
-            "allowed_formats": ["офис", "гибрид", "разъездной", "командировки", "вахта", "удаленка", "не указан"],
-            "queries": [
-                "проверка контрагентов безопасность",
-                "комплаенс проверка контрагентов",
-                "экономическая безопасность проверка контрагентов",
-                "кадровая безопасность экономическая безопасность",
-            ],
-            "title_boost": [
-                ("контрагент", 5.5),
-                ("комплаенс", 4.5),
-                ("due diligence", 4.5),
-                ("экономическ.*безопасн", 4.0),
-                ("кадров.*безопасн", 3.5),
-                ("риск", 3.5),
-            ],
-            "body_boost": [
-                ("проверк.*контрагент|благонадежност.*контрагент", 5.5),
-                ("безопасн.*сдел|экономическ.*безопасн", 4.5),
-                ("кадров.*безопасн|проверк.*кандидат|аффилированн", 3.5),
-                ("комплаенс|due diligence|фрод|риск.*сдел", 4.5),
-                ("контур.*фокус|спарк|инфопрактик|аналитик.*данн", 4.0),
-                ("тендер|закупк|регламент", 2.5),
-                ("переговор|согласован", 2.0),
-            ],
-            "negative": [
-                (_INFOSEC_RE, 12.0),
-                ("высш\\w*\\s+техническ\\w*\\s+образован\\w*|техническ\\w*\\s+образован\\w*|инженерн\\w*\\s+образован\\w*", 12.0),
-                ("юридическ\\w*\\s+образован\\w*|высш\\w*\\s+юридическ\\w*|правово\\w*\\s+образован\\w*|финансов\\w*\\s+образован\\w*|экономическ\\w*\\s+образован\\w*|бухгалтерск\\w*\\s+образован\\w*|аудиторск\\w*\\s+образован\\w*", 10.0),
-                ("опыт\\s+служб\\w*|правоохранительн\\w*|силов\\w*\\s+структур\\w*|органах\\s+внутренних\\s+дел|\\bфсб\\b|\\bмвд\\b", 10.0),
-                ("кадров.*делопроизводств|кдп|воинск.*учет|табел", 10.0),
-                ("охрана|пропускн.*режим|физическ.*охрана", 9.0),
-                (_ASSISTANT_RE, 12.0),
-                ("холодн.*звонк", 8.0),
-            ],
-        },
-        4: {
-            "id": 4,
-            "code": "P4_CORP_PART",
-            "title": "4. Корпоративные партнёрства, развитие и переговоры",
-            "name": "4. Корпоративные партнёрства, развитие и переговоры",
-            "priority_weight": 1.15,
-            "allowed_formats": ["офис", "гибрид", "разъездной", "командировки", "вахта", "удаленка", "не указан"],
-            "queries": [
-                "развитие партнерской сети",
-                "работа с ключевыми клиентами корпоративные",
-                "руководитель направления тендеры контракты",
-            ],
-            "title_boost": [
-                ("партнер", 4.5),
-                ("ключев.*клиент|key account|kam", 4.5),
-                ("корпоратив", 4.0),
-                ("развит", 3.5),
-                ("тендер", 3.5),
-            ],
-            "body_boost": [
-                ("развит.*партнер|партнерск.*сет|стратегическ.*партнер", 4.5),
-                ("ключев.*клиент|корпоратив.*клиент|b2b", 4.0),
-                ("переговор|презентац|коммерческ.*предложен", 3.5),
-                ("тендер|контракт|сопровожден.*сдел", 3.0),
-                ("командировк|встреч", 2.0),
-            ],
-            "negative": [
-                ("холодн.*звонк|холодн.*поиск|холодн.*баз|телефонн\\w*\\s+переговор\\w*", 10.0),
-                ("план.*звонк|количество.*звонк|телемаркетинг", 8.0),
-                ("кадров.*делопроизводств|кдп", 7.0),
-                ("с\\s+0|с\\s+нуля|наработк\\w*\\s+клиентск\\w*\\s+баз\\w*|незнаком\\w*\\s+люд\\w*|активн\\w*\\s+(поиск|привлечени\\w*)\\s+(партнер\\w*|клиент\\w*)|поиск\\s+и\\s+привлечени\\w*\\s+нов\\w*\\s+(корпоративн\\w*\\s+)?клиент\\w*", 11.0),
-                ("запасн\\w*\\s+част\\w*|запчаст\\w*|спецтехник\\w*|промышленн\\w*\\s+клининг\\w*", 10.0),
-                (_DEV_CONST_DESIGN_RE, 12.0),
-                (_ASSISTANT_RE, 12.0),
-                (_PR_MARKETING_RE, 11.0),
-                ("инвестиционн\\w*\\s+гражданств\\w*|второе\\s+гражданств\\w*|услуг\\s+лизинг\\w*", 11.0),
-                ("юридическ\\w*\\s+образован\\w*|высш\\w*\\s+юридическ\\w*|правово\\w*\\s+образован\\w*|финансов\\w*\\s+образован\\w*|экономическ\\w*\\s+образован\\w*|бухгалтерск\\w*\\s+образован\\w*|высш\\w*\\s+техническ\\w*\\s+образован\\w*|техническ\\w*\\s+образован\\w*|инженерн\\w*\\s+образован\\w*", 9.0),
-                (_EXTRA_NOISE_RE, 11.0),
-            ],
-        },
-        5: {
-            "id": 5,
-            "code": "P5_OPS_COORD",
-            "title": "5. Операционная координация и проекты (регламенты, SMART, поле)",
-            "name": "5. Операционная координация и проекты (регламенты, SMART, поле)",
-            "priority_weight": 1.10,
-            "allowed_formats": ["офис", "гибрид", "разъездной", "командировки", "вахта", "удаленка", "не указан"],
-            "queries": [
-                "операционный руководитель проекты регламенты",
-                "координатор проектов регламенты kpi",
-            ],
-            "title_boost": [
-                ("операцион", 4.0),
-                ("проект", 3.5),
-                ("координатор", 3.5),
-                ("руководитель", 2.5),
-                ("директор", 2.5),
-            ],
-            "body_boost": [
-                ("регламент|процесс|бизнес.*процесс|стандарт", 4.0),
-                ("kpi|smart|цел.*показател|бюджет|срок", 3.5),
-                ("командировк|вахт|площадк|объект|подрядчик", 3.0),
-                ("команд|взаимодейств|согласован", 2.0),
-            ],
-            "negative": [
-                ("холодн.*звонк", 8.0),
-                ("кадров.*делопроизводств|кдп", 7.0),
-                ("с\\s+0|с\\s+нуля|наработк\\w*\\s+клиентск\\w*\\s+баз\\w*|поиск\\s+и\\s+привлечени\\w*\\s+нов\\w*\\s+(корпоративн\\w*\\s+)?клиент\\w*", 10.0),
-                (_DEV_CONST_DESIGN_RE, 13.0),
-                (_OIL_ENERGY_MINING_RE, 11.0),
-                (_INFOSEC_RE, 12.0),
-                (_ASSISTANT_RE, 12.0),
-                (_PR_MARKETING_RE, 11.0),
-                ("it-проект\\w*|иТ-проект\\w*", 10.0),
-                ("юридическ\\w*\\s+образован\\w*|высш\\w*\\s+юридическ\\w*|правово\\w*\\s+образован\\w*|финансов\\w*\\s+образован\\w*|экономическ\\w*\\s+образован\\w*|бухгалтерск\\w*\\s+образован\\w*|высш\\w*\\s+техническ\\w*\\s+образован\\w*|техническ\\w*\\s+образован\\w*|инженерн\\w*\\s+образован\\w*", 9.0),
-                (_EXTRA_NOISE_RE, 11.0),
-            ],
-        },
-    },
-    "global_title_penalties": [
-        ("стажер|стажёр|intern", -8.0),
-        ("junior|младш|начинающ", -5.0),
-        ("юрист|адвокат|нотариус", -8.0),
-        ("бухгалтер|главн.*бухгалтер|аудитор", -8.0),
-        ("кадровик|специалист по кадрам|инспектор ок", -9.0),
-        ("оператор call|колл-центр|холодн", -10.0),
-        ("руководитель\\s+отдела\\s+продаж|\\bроп\\b", -9.0),
-        (_ASSISTANT_RE, -12.0),
-        (_DEV_CONST_DESIGN_RE, -12.0),
-        (_PR_MARKETING_RE, -12.0),
-        (_OIL_ENERGY_MINING_RE, -11.0),
-        ("\\bмкк\\b|\\bмфо\\b|микрофинанс|микрокредит|автозалог|под\\s+залог\\s+птс", -12.0),
-        (_INFOSEC_RE, -12.0),
-    ],
-    "global_body_penalties": [
-        ("холодн.*звонк|холодн.*продаж|холодн.*баз|телефонн\\w*\\s+переговор\\w*", -7.0),
-        ("кадров.*делопроизводств|ведение кдп", -6.0),
-        ("с\\s+0|с\\s+нуля|наработк\\w*\\s+клиентск\\w*\\s+баз\\w*|незнаком\\w*\\s+люд\\w*|поиск\\s+и\\s+привлечени\\w*\\s+нов\\w*\\s+(корпоративн\\w*\\s+)?клиент\\w*", -10.0),
-        ("поиск\\s+клиент\\w*\\s+для\\s+предложени\\w*\\s+услуг\\s+лизинг\\w*|активн\\w*\\s+привлечени\\w*\\s+корпоративн\\w*\\s+клиент\\w*", -10.0),
-        ("промышленн\\w*\\s+клининг\\w*|it-проект\\w*|иТ-проект\\w*", -10.0),
-        (_OIL_ENERGY_MINING_RE, -11.0),
-        (_ASSISTANT_RE, -11.0),
-        (_PR_MARKETING_RE, -10.0),
-        ("\\bмкк\\b|\\bмфо\\b|микрофинанс|микрокредит|займ\\w*\\s+под\\s+залог\\s+птс|автозалог", -12.0),
-        (_INFOSEC_RE, -11.0),
-        ("высш\\w*\\s+техническ\\w*\\s+образован\\w*|техническ\\w*\\s+образован\\w*|инженерн\\w*\\s+образован\\w*", -10.0),
-        ("юридическ\\w*\\s+образован\\w*|высш\\w*\\s+юридическ\\w*|правово\\w*\\s+образован\\w*|финансов\\w*\\s+образован\\w*|экономическ\\w*\\s+образован\\w*|бухгалтерск\\w*\\s+образован\\w*|аудиторск\\w*\\s+образован\\w*", -9.0),
-        ("гольф-индустр\\w*|в\\s+гольф\\w*|спортивн\\w*\\s+покер\\w*|покерн\\w*\\s+клуб\\w*|рынк\\w*\\s+спортивн\\w*\\s+покер\\w*|падел\\w*|биомеханик\\w*|биохими\\w*|диетолог\\w*", -12.0),
-        (_DEV_CONST_DESIGN_RE, -12.0),
-        (_EXTRA_NOISE_RE, -11.0),
-        ("опыт\\s+служб\\w*|правоохранительн\\w*|силов\\w*\\s+структур\\w*|органах\\s+внутренних\\s+дел|\\bфсб\\b|\\bмвд\\b", -9.0),
-    ],
+    "queries": [],
+    "global_title_penalties": [],
+    "global_body_penalties": [],
+    "profiles": {},
 }
 
 
@@ -398,6 +117,44 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return result
 
 
+def _parse_profile_id(key: Any, index: int) -> int:
+    if isinstance(key, int):
+        return key
+    s = str(key).strip()
+    if s.isdigit():
+        return int(s)
+    m = re.search(r"(\d+)$", s)
+    if m:
+        return int(m.group(1))
+    return index
+
+
+def _collect_queries(
+    search_cfg: dict[str, Any],
+    profiles: _ProfilesCollection,
+    top_level_queries: Any,
+) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    sources: list[Any] = []
+    if isinstance(search_cfg.get("queries"), list):
+        sources.append(search_cfg["queries"])
+    if isinstance(top_level_queries, list):
+        sources.append(top_level_queries)
+    for p in profiles:
+        if isinstance(p.get("queries"), list):
+            sources.append(p["queries"])
+
+    for src in sources:
+        for q in src:
+            clean = " ".join(str(q).split()).strip()
+            if clean and clean.lower() not in seen:
+                seen.add(clean.lower())
+                ordered.append(clean)
+    return ordered
+
+
 def load_settings(config_path: str | Path = "config.json") -> Settings:
     global SCORING_VERSION
 
@@ -411,25 +168,36 @@ def load_settings(config_path: str | Path = "config.json") -> Settings:
     version = str(raw.get("scoring_version", SCORING_VERSION))
     SCORING_VERSION = version
 
+    search_raw = dict(raw.get("search", {}))
+    if "pages" not in search_raw and "pages_per_query" in search_raw:
+        search_raw["pages"] = search_raw["pages_per_query"]
+    if "request_delay_min" not in search_raw and "request_delay_sec" in search_raw:
+        search_raw["request_delay_min"] = search_raw["request_delay_sec"]
+    if "request_delay_max" not in search_raw and "card_delay_sec" in search_raw:
+        search_raw["request_delay_max"] = search_raw["card_delay_sec"]
+
     profiles_raw = raw.get("profiles", {})
     profiles = _ProfilesCollection()
-    for k, v in profiles_raw.items():
-        pid = int(k)
-        p_dict = _to_attr_dict(v) if isinstance(v, dict) else _AttrDict()
-        p_dict.setdefault("id", pid)
-        p_dict.setdefault("code", f"P{pid}_PROFILE")
-        default_label = p_dict.get("name") or f"Профиль {pid}"
-        p_dict.setdefault("title", default_label)
-        p_dict.setdefault("name", default_label)
-        p_dict.setdefault("queries", [])
-        profiles[pid] = p_dict
+    if isinstance(profiles_raw, dict):
+        for idx, (k, v) in enumerate(profiles_raw.items(), start=1):
+            pid = _parse_profile_id(k, idx)
+            while pid in profiles:
+                pid += 100
+            p_dict = _to_attr_dict(v) if isinstance(v, dict) else _AttrDict()
+            p_dict.setdefault("id", pid)
+            p_dict.setdefault("code", str(k) if not str(k).isdigit() else f"P{pid}")
+            default_label = p_dict.get("name") or p_dict.get("title") or f"Профиль {pid}"
+            p_dict.setdefault("title", default_label)
+            p_dict.setdefault("name", default_label)
+            p_dict.setdefault("queries", [])
+            profiles[pid] = p_dict
 
     return Settings(
         scoring_version=version,
-        search=_to_attr_dict(dict(raw.get("search", {}))),
+        search=_to_attr_dict(search_raw),
         scoring=_to_attr_dict(dict(raw.get("scoring", {}))),
         paths=_to_attr_dict(dict(raw.get("paths", {}))),
-        queries=list(raw.get("queries", [])),
+        queries=_collect_queries(search_raw, profiles, raw.get("queries", [])),
         profiles=profiles,
         global_title_penalties=[tuple(x) for x in raw.get("global_title_penalties", [])],
         global_body_penalties=[tuple(x) for x in raw.get("global_body_penalties", [])],

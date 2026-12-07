@@ -1,0 +1,4 @@
+22:48:50 | INFO    | Удалён файл: data\vacancies_mvp.db
+22:48:50 | INFO    | Удалён файл: output\vacancies_mvp.xlsx
+22:48:50 | INFO    | Удалён файл: output\report_mvp.md
+22:48:50 | INFO    | Сброс завершён. Лог сохранён: logs\reset_20261207_224850.log
